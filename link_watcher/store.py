@@ -1,0 +1,249 @@
+"""SQLite storage.
+
+The Telegram Bot API cannot search a chat's history, so every link and hashtag
+the bot sees is recorded here. Lookups are per chat (never per topic), so the
+whole group - all topics - is searched.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from dataclasses import dataclass
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS links (
+    chat_id     INTEGER NOT NULL,
+    url_key     TEXT    NOT NULL,
+    message_id  INTEGER NOT NULL,
+    thread_id   INTEGER,
+    raw_url     TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, url_key, message_id)
+);
+CREATE INDEX IF NOT EXISTS links_by_message ON links (chat_id, message_id);
+
+CREATE TABLE IF NOT EXISTS hashtags (
+    chat_id     INTEGER NOT NULL,
+    tag         TEXT    NOT NULL,
+    message_id  INTEGER NOT NULL,
+    thread_id   INTEGER,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, tag, message_id)
+);
+CREATE INDEX IF NOT EXISTS hashtags_by_message ON hashtags (chat_id, message_id);
+
+-- Warnings the bot posted, so they can be edited/removed when the source changes.
+CREATE TABLE IF NOT EXISTS warnings (
+    chat_id             INTEGER NOT NULL,
+    source_message_id   INTEGER NOT NULL,
+    kind                TEXT    NOT NULL,   -- 'link' | 'hashtag'
+    warning_message_id  INTEGER NOT NULL,
+    text                TEXT    NOT NULL,
+    PRIMARY KEY (chat_id, source_message_id, kind)
+);
+
+-- Chat exports already loaded (by content hash), so each is imported once.
+CREATE TABLE IF NOT EXISTS imports (
+    sha256       TEXT PRIMARY KEY,
+    path         TEXT NOT NULL,
+    chat_id      INTEGER NOT NULL,
+    messages     INTEGER NOT NULL,
+    imported_at  INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+);
+"""
+
+
+@dataclass(frozen=True)
+class MessageRef:
+    message_id: int
+    thread_id: int | None = None
+
+
+@dataclass(frozen=True)
+class Warning:
+    message_id: int
+    text: str
+
+
+class Store:
+    def __init__(self, path: str):
+        if path != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.db.close()
+
+    # --- lookups ---------------------------------------------------------
+
+    def link_candidates(self, chat_id: int, key: str, before_message_id: int) -> list[MessageRef]:
+        """Earlier messages containing this link, oldest first."""
+        rows = self.db.execute(
+            "SELECT message_id, thread_id FROM links "
+            "WHERE chat_id = ? AND url_key = ? AND message_id < ? ORDER BY message_id",
+            (chat_id, key, before_message_id),
+        )
+        return [MessageRef(*row) for row in rows]
+
+    def hashtag_candidates(self, chat_id: int, tag: str, before_message_id: int) -> list[MessageRef]:
+        """Earlier messages using this hashtag, newest first (most likely to still exist)."""
+        rows = self.db.execute(
+            "SELECT message_id, thread_id FROM hashtags "
+            "WHERE chat_id = ? AND tag = ? AND message_id < ? ORDER BY message_id DESC",
+            (chat_id, tag, before_message_id),
+        )
+        return [MessageRef(*row) for row in rows]
+
+    def repeated_links(self, chat_id: int) -> list[tuple[str, list[MessageRef]]]:
+        """Every link stored more than once, as (raw url of first post, messages oldest first)."""
+        rows = self.db.execute(
+            "SELECT url_key, message_id, thread_id, raw_url FROM links WHERE chat_id = ? AND url_key IN "
+            "(SELECT url_key FROM links WHERE chat_id = ? GROUP BY url_key HAVING COUNT(*) > 1) "
+            "ORDER BY url_key, message_id",
+            (chat_id, chat_id),
+        )
+        groups: dict[str, tuple[str, list[MessageRef]]] = {}
+        for key, message_id, thread_id, raw in rows:
+            groups.setdefault(key, (raw, []))[1].append(MessageRef(message_id, thread_id))
+        return sorted(groups.values(), key=lambda g: g[1][0].message_id)
+
+    def message_links(self, chat_id: int, message_id: int) -> list[str]:
+        """Link keys stored for a message, in the order they appeared."""
+        rows = self.db.execute(
+            "SELECT url_key FROM links WHERE chat_id = ? AND message_id = ? ORDER BY rowid",
+            (chat_id, message_id),
+        )
+        return [row[0] for row in rows]
+
+    def message_hashtags(self, chat_id: int, message_id: int) -> list[str]:
+        rows = self.db.execute(
+            "SELECT tag FROM hashtags WHERE chat_id = ? AND message_id = ? ORDER BY rowid",
+            (chat_id, message_id),
+        )
+        return [row[0] for row in rows]
+
+    def link_warning_sources(self, chat_id: int, keys: list[str], after_message_id: int) -> list[int]:
+        """Later messages that have a repeated-link warning and share one of ``keys``."""
+        if not keys:
+            return []
+        marks = ",".join("?" * len(keys))
+        rows = self.db.execute(
+            "SELECT DISTINCT w.source_message_id FROM warnings w JOIN links l "
+            "ON l.chat_id = w.chat_id AND l.message_id = w.source_message_id "
+            f"WHERE w.chat_id = ? AND w.kind = 'link' AND w.source_message_id > ? AND l.url_key IN ({marks}) "
+            "ORDER BY w.source_message_id",
+            (chat_id, after_message_id, *keys),
+        )
+        return [row[0] for row in rows]
+
+    def recent_warnings(self, chat_id: int, since: int) -> list[tuple[int, str]]:
+        """(source message id, kind) of warnings on messages posted at or after ``since``."""
+        rows = self.db.execute(
+            "SELECT w.source_message_id, w.kind FROM warnings w WHERE w.chat_id = ? AND EXISTS ("
+            "  SELECT 1 FROM links l WHERE l.chat_id = w.chat_id AND l.message_id = w.source_message_id"
+            "  AND l.created_at >= ? UNION ALL"
+            "  SELECT 1 FROM hashtags h WHERE h.chat_id = w.chat_id AND h.message_id = w.source_message_id"
+            "  AND h.created_at >= ?) "
+            "ORDER BY w.source_message_id",
+            (chat_id, since, since),
+        )
+        return [(mid, kind) for mid, kind in rows]
+
+    def warning_chats(self) -> list[int]:
+        return [row[0] for row in self.db.execute("SELECT DISTINCT chat_id FROM warnings")]
+
+    def has_message(self, chat_id: int, message_id: int) -> bool:
+        q = "SELECT 1 FROM {} WHERE chat_id = ? AND message_id = ? LIMIT 1"
+        return any(
+            self.db.execute(q.format(t), (chat_id, message_id)).fetchone() for t in ("links", "hashtags")
+        )
+
+    # --- writes ----------------------------------------------------------
+
+    def save_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        thread_id: int | None,
+        links: dict[str, str],
+        tags: list[str],
+        created_at: int,
+    ) -> None:
+        """Make the stored links/hashtags of a message exactly ``links``/``tags``."""
+        with self.db:
+            self._delete_message_rows(chat_id, message_id)
+            self.db.executemany(
+                "INSERT INTO links VALUES (?, ?, ?, ?, ?, ?)",
+                [(chat_id, key, message_id, thread_id, raw, created_at) for key, raw in links.items()],
+            )
+            self.db.executemany(
+                "INSERT INTO hashtags VALUES (?, ?, ?, ?, ?)",
+                [(chat_id, tag, message_id, thread_id, created_at) for tag in tags],
+            )
+
+    def purge_message(self, chat_id: int, message_id: int) -> list[int]:
+        """Forget a deleted message. Returns ids of bot warnings that replied to it."""
+        with self.db:
+            self._delete_message_rows(chat_id, message_id)
+            orphans = [
+                row[0]
+                for row in self.db.execute(
+                    "SELECT warning_message_id FROM warnings WHERE chat_id = ? AND source_message_id = ?",
+                    (chat_id, message_id),
+                )
+            ]
+            self.db.execute(
+                "DELETE FROM warnings WHERE chat_id = ? AND source_message_id = ?", (chat_id, message_id)
+            )
+        return orphans
+
+    def _delete_message_rows(self, chat_id: int, message_id: int) -> None:
+        for table in ("links", "hashtags"):
+            self.db.execute(f"DELETE FROM {table} WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+
+    # --- bot warnings ----------------------------------------------------
+
+    def get_warnings(self, chat_id: int, source_message_id: int) -> dict[str, Warning]:
+        rows = self.db.execute(
+            "SELECT kind, warning_message_id, text FROM warnings WHERE chat_id = ? AND source_message_id = ?",
+            (chat_id, source_message_id),
+        )
+        return {kind: Warning(mid, text) for kind, mid, text in rows}
+
+    def set_warning(self, chat_id: int, source_message_id: int, kind: str, warning: Warning) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO warnings VALUES (?, ?, ?, ?, ?)",
+                (chat_id, source_message_id, kind, warning.message_id, warning.text),
+            )
+
+    def delete_warning(self, chat_id: int, source_message_id: int, kind: str) -> None:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM warnings WHERE chat_id = ? AND source_message_id = ? AND kind = ?",
+                (chat_id, source_message_id, kind),
+            )
+
+    # --- imports ---------------------------------------------------------
+
+    def was_imported(self, sha256: str) -> bool:
+        return self.db.execute("SELECT 1 FROM imports WHERE sha256 = ?", (sha256,)).fetchone() is not None
+
+    def mark_imported(self, sha256: str, path: str, chat_id: int, messages: int) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO imports (sha256, path, chat_id, messages) VALUES (?, ?, ?, ?)",
+                (sha256, path, chat_id, messages),
+            )
+
+    def stats(self, chat_id: int) -> tuple[int, int]:
+        links = self.db.execute(
+            "SELECT COUNT(DISTINCT url_key) FROM links WHERE chat_id = ?", (chat_id,)
+        ).fetchone()[0]
+        tags = self.db.execute(
+            "SELECT COUNT(DISTINCT tag) FROM hashtags WHERE chat_id = ?", (chat_id,)
+        ).fetchone()[0]
+        return links, tags

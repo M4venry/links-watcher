@@ -1,0 +1,7 @@
+# Whitelist: only what the image needs. archive/ is git-ignored but IS shipped,
+# so the bot can import old chat exports on startup.
+*
+!pyproject.toml
+!link_watcher
+!archive
+**/__pycache__

@@ -1,0 +1,20 @@
+# Change `app` to a globally unique name (or let `fly launch --no-deploy` pick one).
+app = "link-watcher-bot"
+primary_region = "ams"
+
+[build]
+
+[env]
+  DB_PATH = "/data/link_watcher.db"
+  LOG_LEVEL = "INFO"
+
+# SQLite lives on this volume so history survives deploys/restarts.
+[mounts]
+  source = "link_watcher_data"
+  destination = "/data"
+
+# No [http_service]: the bot uses long polling, so it needs no public port and
+# Fly will not auto-stop it. Run exactly ONE machine (two pollers conflict).
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
