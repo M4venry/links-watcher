@@ -54,7 +54,9 @@ Hashtags are case-insensitive (`#Books` == `#books`).
   hashtag it sees. It learns older messages from the chat exports in `archive/` (see step 4).
 - **Edited messages:** an edit replaces what the bot saved for that message. The bot also updates its own
   warning to match: it posts one if the edit adds a repeated link or new hashtag, rewrites the text if the
-  list changes, or deletes the warning if the cause was edited out.
+  list changes, or deletes the warning if the cause was edited out. An edit is only warned about for
+  what it adds, so editing an old message (for example one imported from an export) doesn't flag what it
+  already had. A hashtag used by any other message, earlier or later, is not new.
 - **Deleting a warning dismisses it.** If you delete one of the bot's warnings, the bot doesn't post it
   again when you edit the message, unless the edit adds something new: another repeated link, or
   another new hashtag. Then a fresh warning is posted.

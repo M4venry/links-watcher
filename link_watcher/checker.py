@@ -134,8 +134,9 @@ class Checker:
         """The earlier copies a repeated-link warning lists, each once."""
         return list(dict.fromkeys((await self.earliest_copies(keys, before_message_id)).values()))
 
-    async def is_new_hashtag(self, tag: str, before_message_id: int) -> bool:
-        for ref in self.store.hashtag_candidates(self.chat_id, tag, before_message_id):
+    async def is_new_hashtag(self, tag: str, message_id: int) -> bool:
+        """True if no other message in the chat (earlier or later) still uses ``tag``."""
+        for ref in self.store.hashtag_candidates(self.chat_id, tag, message_id):
             if await self.alive(ref.message_id):
                 return False
         return True
@@ -241,6 +242,7 @@ async def handle(store: Store, responder: Responder, msg: Incoming) -> None:
     if new_tags:
         desired["hashtag"] = NEW_HASHTAG_TEXT
     # Did this edit add a repeated link / new hashtag the message didn't have before?
+    # (Always true for a new message, since it had nothing before.)
     added = {
         "link": not set(earliest) <= before["link"],
         "hashtag": not set(new_tags) <= before["hashtag"],
@@ -249,6 +251,10 @@ async def handle(store: Store, responder: Responder, msg: Incoming) -> None:
     for kind, text in desired.items():
         current = existing.get(kind)
         if text and current is None:
+            # An edit only warns about what it added: a message that never had a warning (imported
+            # from an export, or seen while the bot had no record of it) isn't flagged retroactively.
+            if not added[kind]:
+                continue
             sent = await responder.reply(text)
             store.set_warning(msg.chat_id, msg.message_id, kind, Warning(sent, text))
         elif text and current:

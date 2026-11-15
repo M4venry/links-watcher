@@ -388,6 +388,34 @@ def test_live_hashtag_warning_not_duplicated_when_edit_adds_new_hashtag(send, tg
     assert list(tg.posted) == [wid]
 
 
+def test_editing_imported_message_to_known_hashtags_is_quiet(send, store):
+    # The reported case: #business was first used by message 57 (imported, so it never had a
+    # warning) and later by 227; #software was used before, by 52.
+    store.save_message(CHAT_ID, 52, None, {}, ["#software"], 0)
+    store.save_message(CHAT_ID, 57, None, {}, ["#business", "#tools"], 0)
+    store.save_message(CHAT_ID, 227, None, {}, ["#business"], 0)
+    assert send(57, [("hashtag", "#business"), " ", ("hashtag", "#software")]) == []
+
+
+def test_hashtag_used_only_by_a_later_message_is_not_new_on_edit(send):
+    send(10, ["hi"])
+    send(11, [("hashtag", "#later")])
+    assert send(10, ["hi ", ("hashtag", "#later")]) == []
+
+
+def test_editing_imported_message_does_not_flag_what_it_already_had(send, store):
+    store.save_message(CHAT_ID, 10, None, {}, ["#only_here"], 0)  # its sole use, imported: no warning
+    assert send(10, ["typo fixed ", ("hashtag", "#only_here")]) == []
+    assert send(10, [("hashtag", "#only_here"), " ", ("hashtag", "#brand_new")]) == [NEW_HASHTAG_TEXT]
+
+
+def test_editing_imported_repeat_does_not_flag_it_retroactively(send, store):
+    store.save_message(CHAT_ID, 10, None, {"a.com": "a.com", "b.com": "b.com"}, [], 0)
+    store.save_message(CHAT_ID, 11, None, {"a.com": "a.com"}, [], 0)
+    assert send(11, ["typo fixed ", ("url", "a.com")]) == []
+    assert send(11, [("url", "a.com"), " ", ("url", "b.com")]) == [f"{REPEATED_TEXT}\n{LINK}/10"]
+
+
 def test_dismissed_link_warning_stays_gone_when_edit_only_removes_a_link(send, tg):
     send(10, [("url", "a.com")])
     send(11, [("url", "b.com")])

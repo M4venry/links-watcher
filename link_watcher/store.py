@@ -88,12 +88,16 @@ class Store:
         )
         return [MessageRef(*row) for row in rows]
 
-    def hashtag_candidates(self, chat_id: int, tag: str, before_message_id: int) -> list[MessageRef]:
-        """Earlier messages using this hashtag, newest first (most likely to still exist)."""
+    def hashtag_candidates(self, chat_id: int, tag: str, other_than_message_id: int) -> list[MessageRef]:
+        """Other messages using this hashtag, newest first (most likely to still exist).
+
+        Later messages count too: when an old message is edited, a tag first used after it
+        is still not new to the group.
+        """
         rows = self.db.execute(
             "SELECT message_id, thread_id FROM hashtags "
-            "WHERE chat_id = ? AND tag = ? AND message_id < ? ORDER BY message_id DESC",
-            (chat_id, tag, before_message_id),
+            "WHERE chat_id = ? AND tag = ? AND message_id != ? ORDER BY message_id DESC",
+            (chat_id, tag, other_than_message_id),
         )
         return [MessageRef(*row) for row in rows]
 
