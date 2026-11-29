@@ -22,7 +22,9 @@ from link_watcher.bot import (
 from link_watcher.checker import (
     MAX_REPLY_LEN,
     NEW_HASHTAG_TEXT,
+    NO_GENERAL_REPEATS_TEXT,
     NO_HASHTAGS_TEXT,
+    NO_TOPICS_TEXT,
     NO_REPEATS_TEXT,
     REPEATED_TEXT,
     RETRACTED_TEXT,
@@ -527,6 +529,42 @@ def test_scan_fixes_warnings_pointing_at_deleted_copy(send, scan, tg):
     tg.deleted.add(10)
     assert scan() == [NO_REPEATS_TEXT]
     assert tg.warnings_for(11) == []
+
+
+@pytest.fixture
+def fscan(store, tg):
+    return lambda general=False: asyncio.run(
+        scan_repeats(store, tg.responder(0), CHAT_ID, None, forum=True, general=general)
+    )
+
+
+def test_scan_links_leaves_out_general(send, fscan):
+    send(10, [("url", "a.com")], thread_id=3, forum=True)
+    send(11, [("url", "a.com")], forum=True)  # General
+    send(12, [("url", "b.com")], thread_id=3, forum=True)
+    send(13, [("url", "b.com")], thread_id=7, forum=True)
+    send(14, [("url", "b.com")], forum=True)  # General
+    assert fscan() == [f"Repeated links: 1\n\nb.com (2×)\n{LINK}/3/12\n{LINK}/7/13"]
+
+
+def test_scan_general_links_looks_only_in_general(send, fscan):
+    send(10, [("url", "a.com")], thread_id=3, forum=True)
+    send(11, [("url", "a.com")], forum=True)
+    send(12, [("url", "b.com")], forum=True)
+    send(13, [("url", "b.com")], forum=True)
+    assert fscan(general=True) == [f"Repeated links in General: 1\n\nb.com (2×)\n{LINK}/12\n{LINK}/13"]
+
+
+def test_scan_general_links_nothing_repeated(send, fscan):
+    send(10, [("url", "a.com")], thread_id=3, forum=True)
+    send(11, [("url", "a.com")], forum=True)
+    assert fscan(general=True) == [NO_GENERAL_REPEATS_TEXT]
+
+
+def test_scan_general_links_in_group_without_topics(send, store, tg):
+    send(10, [("url", "a.com")])
+    send(11, [("url", "a.com")])
+    assert asyncio.run(scan_repeats(store, tg.responder(0), CHAT_ID, None, general=True)) == [NO_TOPICS_TEXT]
 
 
 def test_scan_splits_long_output(send, scan):

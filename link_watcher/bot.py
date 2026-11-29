@@ -145,8 +145,7 @@ async def run_scan(responder: TelegramResponder, chat_id: int, scan) -> None:
         await responder.reply(text)
 
 
-async def on_scan_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/scan_links (or /scan-links): list every link currently posted more than once."""
+async def _scan_links(update: Update, context: ContextTypes.DEFAULT_TYPE, general: bool) -> None:
     message = update.effective_message
     if not message or not _allowed(context, message.chat.id):
         return
@@ -155,9 +154,26 @@ async def on_scan_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     async def scan() -> list[str]:
         async with context.bot_data["lock"]:
-            return await scan_repeats(context.bot_data["store"], responder, chat.id, chat.username)
+            return await scan_repeats(
+                context.bot_data["store"],
+                responder,
+                chat.id,
+                chat.username,
+                forum=bool(chat.is_forum),
+                general=general,
+            )
 
     await run_scan(responder, chat.id, scan)
+
+
+async def on_scan_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/scan_links (or /scan-links): list every link posted more than once in the topics (not General)."""
+    await _scan_links(update, context, general=False)
+
+
+async def on_scan_general_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/scan_general_links: list every link posted more than once in the General topic."""
+    await _scan_links(update, context, general=True)
 
 
 async def _hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE, links: bool) -> None:
@@ -194,7 +210,8 @@ async def on_hashtag_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 # Shown by /help, and sent to Telegram at startup for the "/" command menu.
 COMMANDS = [
     ("help", "Show the bot's commands"),
-    ("scan_links", "List every link posted more than once, with a link to each copy"),
+    ("scan_links", "List every link posted more than once in the topics, with a link to each copy"),
+    ("scan_general_links", "List every link posted more than once in General, with a link to each copy"),
     ("hashtags", "List every hashtag used in the topics, with how many posts use it"),
     ("hashtag_links", "List every hashtag used in the topics, with a link to each post"),
 ]
@@ -266,6 +283,9 @@ def build_app(
     app.add_handler(CommandHandler("help", on_help, filters=groups & filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler("scan_links", on_scan_links, filters=groups & filters.UpdateType.MESSAGE))
     app.add_handler(MessageHandler(groups & filters.UpdateType.MESSAGE & SCAN_LINKS_TEXT, on_scan_links))
+    app.add_handler(
+        CommandHandler("scan_general_links", on_scan_general_links, filters=groups & filters.UpdateType.MESSAGE)
+    )
     app.add_handler(CommandHandler("hashtags", on_hashtags, filters=groups & filters.UpdateType.MESSAGE))
     app.add_handler(
         CommandHandler("hashtag_links", on_hashtag_links, filters=groups & filters.UpdateType.MESSAGE)

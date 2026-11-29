@@ -20,6 +20,9 @@ REPEATED_TEXT = "Repeated link found!"
 NEW_HASHTAG_TEXT = "A new hashtag is created!"
 NO_REPEATS_TEXT = "No repeated links found."
 SCAN_HEADER = "Repeated links"
+NO_GENERAL_REPEATS_TEXT = "No repeated links found in General."
+GENERAL_SCAN_HEADER = "Repeated links in General"
+NO_TOPICS_TEXT = "This group has no topics, so it has no General chat. Use /scan_links instead."
 NO_HASHTAGS_TEXT = "No hashtags found."
 HASHTAGS_HEADER = "Hashtags"
 # Shown instead when a stale warning can't be deleted (bots can't delete messages older than 48h).
@@ -173,22 +176,34 @@ class Checker:
             self.store.delete_warning(self.chat_id, source, "link")
 
 
-async def scan_repeats(store: Store, responder: Responder, chat_id: int, username: str | None) -> list[str]:
-    """All links currently posted more than once in the chat, as reply texts (each under MAX_REPLY_LEN).
+async def scan_repeats(
+    store: Store,
+    responder: Responder,
+    chat_id: int,
+    username: str | None,
+    *,
+    forum: bool = False,
+    general: bool = False,
+) -> list[str]:
+    """All links currently posted more than once, as reply texts (each under MAX_REPLY_LEN).
 
+    In a forum, only the topics are scanned (General left out), or with ``general`` only General.
     Every copy is confirmed to still exist first; deleted messages are forgotten, as in ``handle``.
     """
+    if general and not forum:
+        return [NO_TOPICS_TEXT]
     checker = Checker(store, responder, chat_id, username)
     groups: list[tuple[str, list[MessageRef]]] = []
-    for raw, refs in store.repeated_links(chat_id):
+    where = ("general" if general else "topics") if forum else None
+    for raw, refs in store.repeated_links(chat_id, where=where):
         alive = [ref for ref in refs if await checker.alive(ref.message_id)]
         if len(alive) > 1:
             groups.append((raw, alive))
 
     if not groups:
-        return [NO_REPEATS_TEXT]
+        return [NO_GENERAL_REPEATS_TEXT if general else NO_REPEATS_TEXT]
     blocks = [_block(f"{raw} ({len(refs)}×)", chat_id, username, refs) for raw, refs in groups]
-    return _chunked(f"{SCAN_HEADER}: {len(groups)}", blocks)
+    return _chunked(f"{GENERAL_SCAN_HEADER if general else SCAN_HEADER}: {len(groups)}", blocks)
 
 
 async def list_hashtags(

@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS imports (
 # out). Messages imported from an export whose topic couldn't be worked out are stored the same way.
 GENERAL_TOPIC_ID = 1
 _TOPICS_ONLY = f" AND COALESCE(thread_id, {GENERAL_TOPIC_ID}) != {GENERAL_TOPIC_ID}"
+_GENERAL_ONLY = f" AND COALESCE(thread_id, {GENERAL_TOPIC_ID}) = {GENERAL_TOPIC_ID}"
 
 
 @dataclass(frozen=True)
@@ -122,11 +123,15 @@ class Store:
             groups.setdefault(tag, []).append(MessageRef(message_id, thread_id))
         return list(groups.items())
 
-    def repeated_links(self, chat_id: int) -> list[tuple[str, list[MessageRef]]]:
-        """Every link stored more than once, as (raw url of first post, messages oldest first)."""
+    def repeated_links(self, chat_id: int, *, where: str | None = None) -> list[tuple[str, list[MessageRef]]]:
+        """Every link stored more than once, as (raw url of first post, messages oldest first).
+
+        ``where``: ``"topics"`` leaves out a forum's General topic, ``"general"`` looks only there.
+        """
+        scope = {None: "", "topics": _TOPICS_ONLY, "general": _GENERAL_ONLY}[where]
         rows = self.db.execute(
-            "SELECT url_key, message_id, thread_id, raw_url FROM links WHERE chat_id = ? AND url_key IN "
-            "(SELECT url_key FROM links WHERE chat_id = ? GROUP BY url_key HAVING COUNT(*) > 1) "
+            f"SELECT url_key, message_id, thread_id, raw_url FROM links WHERE chat_id = ?{scope} AND url_key IN "
+            f"(SELECT url_key FROM links WHERE chat_id = ?{scope} GROUP BY url_key HAVING COUNT(*) > 1) "
             "ORDER BY url_key, message_id",
             (chat_id, chat_id),
         )

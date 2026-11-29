@@ -22,7 +22,7 @@ The list commands take a while (they check every post still exists), so the bot 
 - **`/help`**: lists the commands below, each with a short description.
 
 - **`/scan_links`** (also accepts `/scan-links`): lists every link that is currently posted more than once
-  in the group, with a link to each copy:
+  in the group's topics (General is left out), with a link to each copy:
   ```
   Repeated links: 1
 
@@ -33,6 +33,7 @@ The list commands take a while (they check every post still exists), so the bot 
   Before listing a copy, the bot checks that it still exists (see *Deleted messages* below). Long results
   are split over several messages. Telegram command names can't contain `-`, so only `/scan_links` shows
   up as a clickable command.
+- **`/scan_general_links`**: the same, but only looks in the General topic (`Repeated links in General: 1`).
 - **`/hashtags`**: lists every hashtag used in the group's topics (not General), alphabetically, with
   how many posts use it:
   ```
