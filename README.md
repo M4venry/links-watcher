@@ -9,8 +9,14 @@ A Telegram bot for a private group (topics supported). It replies to messages th
   ```
   If several links in the message were posted before, each earlier message is listed on its own line.
 - **use a hashtag that has never been used** in the group: `A new hashtag is created!`
+  The **General** topic is left out: hashtags posted there are never flagged, and they don't count as
+  uses. A tag that only appears in General (for example in a pinned list of tags to use) is still new
+  when it is first used in a topic. Repeated links are still flagged in General.
 
 ## Commands
+
+All three commands take a while (they check every post still exists), so the bot first replies
+`Scanning...` and then edits that message into the result.
 
 - **`/scan_links`** (also accepts `/scan-links`): lists every link that is currently posted more than once
   in the group, with a link to each copy:
@@ -24,6 +30,27 @@ A Telegram bot for a private group (topics supported). It replies to messages th
   Before listing a copy, the bot checks that it still exists (see *Deleted messages* below). Long results
   are split over several messages. Telegram command names can't contain `-`, so only `/scan_links` shows
   up as a clickable command.
+- **`/hashtags`**: lists every hashtag used in the group's topics (not General), alphabetically, with
+  how many posts use it:
+  ```
+  Hashtags: 2
+
+  #art (1)
+  #books (2)
+  ```
+- **`/hashtag_links`**: the same list, with a link to each post under its hashtag:
+  ```
+  Hashtags: 2
+
+  #art (1)
+  https://t.me/c/1234567890/7/11
+
+  #books (2)
+  https://t.me/c/1234567890/5/10
+  https://t.me/c/1234567890/7/11
+  ```
+  Like `/scan_links`, both check each post still exists first and split long results over several
+  messages. In a group without topics they list every hashtag.
 
 ## How links are compared
 
@@ -122,4 +149,5 @@ ships it to your private Fly registry. You can also import manually: `link-watch
 
 Exports don't include topic ids. The importer works them out by following reply chains back to each
 topic's first message. When it can't (General topic, quote-replies), the link just leaves out the topic
-part, and it still opens the right message.
+part, and it still opens the right message. Such messages count as General, so their hashtags are left
+out of `/hashtags` and of new-hashtag checks.

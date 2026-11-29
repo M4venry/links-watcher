@@ -11,7 +11,7 @@ from telegram import Bot, LinkPreviewOptions, Message, MessageEntity, Update
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from .checker import Incoming, handle, recheck, scan_repeats
+from .checker import Incoming, handle, list_hashtags, recheck, scan_repeats
 from .import_export import import_archive_dir
 from .store import Store
 
@@ -47,6 +47,7 @@ def to_incoming(message: Message) -> Incoming:
         created_at=int(message.date.timestamp()),
         urls=urls,
         hashtags=hashtags,
+        forum=bool(message.chat.is_forum),
     )
 
 
@@ -121,16 +122,73 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await handle(context.bot_data["store"], TelegramResponder(context.bot, message), to_incoming(message))
 
 
+SCANNING_TEXT = "Scanning..."
+SCAN_FAILED_TEXT = "Scan failed, please try again."
+
+
+async def run_scan(responder: TelegramResponder, chat_id: int, scan) -> None:
+    """Post "Scanning..." at once, then turn it into the first page of ``await scan()``.
+
+    The existence checks behind a scan take a while; this shows the command was received.
+    Further pages are sent as new replies.
+    """
+    placeholder = await responder.reply(SCANNING_TEXT)
+    try:
+        texts = await scan()
+    except Exception:
+        await responder.edit(chat_id, placeholder, SCAN_FAILED_TEXT)
+        raise
+    first, *rest = texts
+    if not await responder.edit(chat_id, placeholder, first):
+        await responder.reply(first)
+    for text in rest:
+        await responder.reply(text)
+
+
 async def on_scan_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/scan_links (or /scan-links): list every link currently posted more than once."""
     message = update.effective_message
     if not message or not _allowed(context, message.chat.id):
         return
     responder = TelegramResponder(context.bot, message)
-    async with context.bot_data["lock"]:
-        texts = await scan_repeats(context.bot_data["store"], responder, message.chat.id, message.chat.username)
-    for text in texts:
-        await responder.reply(text)
+    chat = message.chat
+
+    async def scan() -> list[str]:
+        async with context.bot_data["lock"]:
+            return await scan_repeats(context.bot_data["store"], responder, chat.id, chat.username)
+
+    await run_scan(responder, chat.id, scan)
+
+
+async def _hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE, links: bool) -> None:
+    message = update.effective_message
+    if not message or not _allowed(context, message.chat.id):
+        return
+    responder = TelegramResponder(context.bot, message)
+    chat = message.chat
+
+    async def scan() -> list[str]:
+        async with context.bot_data["lock"]:
+            return await list_hashtags(
+                context.bot_data["store"],
+                responder,
+                chat.id,
+                chat.username,
+                forum=bool(chat.is_forum),
+                links=links,
+            )
+
+    await run_scan(responder, chat.id, scan)
+
+
+async def on_hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/hashtags: list every hashtag and how many posts use it (General topic left out)."""
+    await _hashtags(update, context, links=False)
+
+
+async def on_hashtag_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/hashtag_links: list every hashtag with a link to each post using it (General topic left out)."""
+    await _hashtags(update, context, links=True)
 
 
 # Telegram command names can't contain "-", so "/scan-links" arrives as plain text.
@@ -180,6 +238,10 @@ def build_app(
     # Registered before the catch-all so a command isn't also treated as a regular message.
     app.add_handler(CommandHandler("scan_links", on_scan_links, filters=groups & filters.UpdateType.MESSAGE))
     app.add_handler(MessageHandler(groups & filters.UpdateType.MESSAGE & SCAN_LINKS_TEXT, on_scan_links))
+    app.add_handler(CommandHandler("hashtags", on_hashtags, filters=groups & filters.UpdateType.MESSAGE))
+    app.add_handler(
+        CommandHandler("hashtag_links", on_hashtag_links, filters=groups & filters.UpdateType.MESSAGE)
+    )
     app.add_handler(
         MessageHandler(groups & (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE), on_message)
     )

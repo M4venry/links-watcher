@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS imports (
 """
 
 
+# In a forum, messages outside any topic belong to General (topic id 1; the Bot API leaves the id
+# out). Messages imported from an export whose topic couldn't be worked out are stored the same way.
+GENERAL_TOPIC_ID = 1
+_TOPICS_ONLY = f" AND COALESCE(thread_id, {GENERAL_TOPIC_ID}) != {GENERAL_TOPIC_ID}"
+
+
 @dataclass(frozen=True)
 class MessageRef:
     message_id: int
@@ -88,18 +94,33 @@ class Store:
         )
         return [MessageRef(*row) for row in rows]
 
-    def hashtag_candidates(self, chat_id: int, tag: str, other_than_message_id: int) -> list[MessageRef]:
+    def hashtag_candidates(
+        self, chat_id: int, tag: str, other_than_message_id: int, *, topics_only: bool = False
+    ) -> list[MessageRef]:
         """Other messages using this hashtag, newest first (most likely to still exist).
 
         Later messages count too: when an old message is edited, a tag first used after it
-        is still not new to the group.
+        is still not new to the group. ``topics_only`` leaves out a forum's General topic.
         """
         rows = self.db.execute(
             "SELECT message_id, thread_id FROM hashtags "
-            "WHERE chat_id = ? AND tag = ? AND message_id != ? ORDER BY message_id DESC",
+            f"WHERE chat_id = ? AND tag = ? AND message_id != ?{_TOPICS_ONLY if topics_only else ''} "
+            "ORDER BY message_id DESC",
             (chat_id, tag, other_than_message_id),
         )
         return [MessageRef(*row) for row in rows]
+
+    def all_hashtags(self, chat_id: int, *, topics_only: bool = False) -> list[tuple[str, list[MessageRef]]]:
+        """Every hashtag in the chat, alphabetically, each with its messages oldest first."""
+        rows = self.db.execute(
+            "SELECT tag, message_id, thread_id FROM hashtags "
+            f"WHERE chat_id = ?{_TOPICS_ONLY if topics_only else ''} ORDER BY tag, message_id",
+            (chat_id,),
+        )
+        groups: dict[str, list[MessageRef]] = {}
+        for tag, message_id, thread_id in rows:
+            groups.setdefault(tag, []).append(MessageRef(message_id, thread_id))
+        return list(groups.items())
 
     def repeated_links(self, chat_id: int) -> list[tuple[str, list[MessageRef]]]:
         """Every link stored more than once, as (raw url of first post, messages oldest first)."""

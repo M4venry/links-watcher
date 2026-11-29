@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Protocol
 
 from .normalize import normalize_hashtag, normalize_url
-from .store import MessageRef, Store, Warning
+from .store import GENERAL_TOPIC_ID, MessageRef, Store, Warning
 
 log = logging.getLogger("link_watcher")
 
@@ -20,6 +20,8 @@ REPEATED_TEXT = "Repeated link found!"
 NEW_HASHTAG_TEXT = "A new hashtag is created!"
 NO_REPEATS_TEXT = "No repeated links found."
 SCAN_HEADER = "Repeated links"
+NO_HASHTAGS_TEXT = "No hashtags found."
+HASHTAGS_HEADER = "Hashtags"
 # Shown instead when a stale warning can't be deleted (bots can't delete messages older than 48h).
 RETRACTED_TEXT = {"link": "No longer a repeated link.", "hashtag": "No longer a new hashtag."}
 MAX_REPLY_LEN = 4000  # Telegram allows 4096 (UTF-16 units); leave headroom
@@ -41,6 +43,12 @@ class Incoming:
     created_at: int
     urls: list[str] = field(default_factory=list)
     hashtags: list[str] = field(default_factory=list)
+    forum: bool = False  # the chat has topics
+
+    @property
+    def in_general(self) -> bool:
+        """Posted in a forum's General topic, which is for discussion, not posts."""
+        return self.forum and self.thread_id in (None, GENERAL_TOPIC_ID)
 
 
 def normalize_all(urls: Iterable[str], hashtags: Iterable[str]) -> tuple[dict[str, str], list[str]]:
@@ -134,9 +142,12 @@ class Checker:
         """The earlier copies a repeated-link warning lists, each once."""
         return list(dict.fromkeys((await self.earliest_copies(keys, before_message_id)).values()))
 
-    async def is_new_hashtag(self, tag: str, message_id: int) -> bool:
-        """True if no other message in the chat (earlier or later) still uses ``tag``."""
-        for ref in self.store.hashtag_candidates(self.chat_id, tag, message_id):
+    async def is_new_hashtag(self, tag: str, message_id: int, *, topics_only: bool = False) -> bool:
+        """True if no other message in the chat (earlier or later) still uses ``tag``.
+
+        ``topics_only``: uses in a forum's General topic don't count.
+        """
+        for ref in self.store.hashtag_candidates(self.chat_id, tag, message_id, topics_only=topics_only):
             if await self.alive(ref.message_id):
                 return False
         return True
@@ -176,17 +187,56 @@ async def scan_repeats(store: Store, responder: Responder, chat_id: int, usernam
 
     if not groups:
         return [NO_REPEATS_TEXT]
-    blocks = [
-        f"{raw} ({len(refs)}×)\n" + "\n".join(message_link(chat_id, username, r) for r in refs)
-        for raw, refs in groups
-    ]
-    chunks = [f"{SCAN_HEADER}: {len(groups)}"]
+    blocks = [_block(f"{raw} ({len(refs)}×)", chat_id, username, refs) for raw, refs in groups]
+    return _chunked(f"{SCAN_HEADER}: {len(groups)}", blocks)
+
+
+async def list_hashtags(
+    store: Store,
+    responder: Responder,
+    chat_id: int,
+    username: str | None,
+    *,
+    forum: bool = False,
+    links: bool = True,
+) -> list[str]:
+    """Every hashtag in the chat with its post count, as reply texts. With ``links``, each tag is
+    followed by a link to every message using it.
+
+    In a forum, the General topic is left out. Every message is confirmed to still exist first;
+    deleted ones are forgotten, as in ``handle``.
+    """
+    checker = Checker(store, responder, chat_id, username)
+    groups: list[tuple[str, list[MessageRef]]] = []
+    for tag, refs in store.all_hashtags(chat_id, topics_only=forum):
+        alive = [ref for ref in refs if await checker.alive(ref.message_id)]
+        if alive:
+            groups.append((tag, alive))
+
+    if not groups:
+        return [NO_HASHTAGS_TEXT]
+    header = f"{HASHTAGS_HEADER}: {len(groups)}"
+    if not links:
+        return _chunked(header, [f"{tag} ({len(refs)})" for tag, refs in groups], sep="\n")
+    blocks = [_block(f"{tag} ({len(refs)})", chat_id, username, refs) for tag, refs in groups]
+    return _chunked(header, blocks)
+
+
+def _block(title: str, chat_id: int, username: str | None, refs: list[MessageRef]) -> str:
+    return title + "\n" + "\n".join(message_link(chat_id, username, r) for r in refs)
+
+
+def _chunked(header: str, blocks: list[str], sep: str = "\n\n") -> list[str]:
+    """Join blocks under ``header`` (separated by a blank line), split into replies of at most
+    MAX_REPLY_LEN. ``sep`` joins the blocks to each other."""
+    chunks = [header]
     for block in blocks:
         block = block[:MAX_REPLY_LEN]
-        if len(chunks[-1]) + 2 + len(block) > MAX_REPLY_LEN:
+        glue = "\n\n" if chunks[-1] == header else sep
+        if len(chunks[-1]) + len(glue) + len(block) > MAX_REPLY_LEN:
             chunks.append(block)
         else:
-            chunks[-1] += "\n\n" + block
+            chunks[-1] += glue + block
     return chunks
 
 
@@ -232,7 +282,12 @@ async def handle(store: Store, responder: Responder, msg: Incoming) -> None:
     checker = Checker(store, responder, msg.chat_id, msg.chat_username, skip=msg.message_id)
     earliest = await checker.earliest_copies(keys, msg.message_id)
     repeated = list(dict.fromkeys(earliest.values()))
-    new_tags = [tag for tag in tags if await checker.is_new_hashtag(tag, msg.message_id)]
+    # The General topic is for discussion: its hashtags are never new, and don't make a tag known.
+    new_tags = (
+        []
+        if msg.in_general
+        else [tag for tag in tags if await checker.is_new_hashtag(tag, msg.message_id, topics_only=msg.forum)]
+    )
 
     store.save_message(msg.chat_id, msg.message_id, msg.thread_id, keys, tags, msg.created_at)
 
