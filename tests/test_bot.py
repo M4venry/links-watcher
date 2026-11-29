@@ -5,11 +5,16 @@ import pytest
 from telegram import Chat, Message, MessageEntity, User
 from telegram.error import BadRequest
 
+from telegram.ext import CommandHandler
+
 from link_watcher.bot import (
+    COMMANDS,
+    HELP_TEXT,
     SCAN_FAILED_TEXT,
     SCANNING_TEXT,
     TelegramResponder,
     _is_missing,
+    build_app,
     extract,
     run_scan,
     to_incoming,
@@ -631,6 +636,14 @@ def test_run_scan_reports_failure(tg):
 
 
 # --- misc ----------------------------------------------------------------
+def test_help_lists_every_registered_command(store):
+    app = build_app("1:x", store, set())
+    registered = {c for h in app.handlers[0] if isinstance(h, CommandHandler) for c in h.commands}
+    assert registered == {name for name, _ in COMMANDS}
+    for name, description in COMMANDS:
+        assert f"/{name} - {description}" in HELP_TEXT
+
+
 
 
 def test_message_link_formats():

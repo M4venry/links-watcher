@@ -7,7 +7,7 @@ import logging
 import os
 import time
 
-from telegram import Bot, LinkPreviewOptions, Message, MessageEntity, Update
+from telegram import Bot, BotCommand, LinkPreviewOptions, Message, MessageEntity, Update
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -191,6 +191,29 @@ async def on_hashtag_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await _hashtags(update, context, links=True)
 
 
+# Shown by /help, and sent to Telegram at startup for the "/" command menu.
+COMMANDS = [
+    ("help", "Show the bot's commands"),
+    ("scan_links", "List every link posted more than once, with a link to each copy"),
+    ("hashtags", "List every hashtag used in the topics, with how many posts use it"),
+    ("hashtag_links", "List every hashtag used in the topics, with a link to each post"),
+]
+
+HELP_TEXT = (
+    "I reply when a message repeats a link posted before, or uses a hashtag nobody has used yet "
+    "(hashtags in General don't count).\n\nCommands:\n"
+    + "\n".join(f"/{name} - {description}" for name, description in COMMANDS)
+)
+
+
+async def on_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/help: list the bot's commands."""
+    message = update.effective_message
+    if not message or not _allowed(context, message.chat.id):
+        return
+    await TelegramResponder(context.bot, message).reply(HELP_TEXT)
+
+
 # Telegram command names can't contain "-", so "/scan-links" arrives as plain text.
 SCAN_LINKS_TEXT = filters.Regex(r"^/scan-links(@\w+)?\s*$")
 
@@ -223,6 +246,10 @@ def build_app(
     background: list[asyncio.Task] = []
 
     async def start_recheck(app: Application) -> None:
+        try:
+            await app.bot.set_my_commands([BotCommand(name, desc) for name, desc in COMMANDS])
+        except TelegramError as err:
+            log.warning("Could not set the command menu (%s)", err)
         if recheck_minutes > 0:
             background.append(asyncio.create_task(recheck_loop(app, recheck_minutes * 60, recheck_days)))
 
@@ -236,6 +263,7 @@ def build_app(
     app.bot_data["lock"] = asyncio.Lock()  # one handler or sweep step touches the db/warnings at a time
     groups = filters.ChatType.GROUPS
     # Registered before the catch-all so a command isn't also treated as a regular message.
+    app.add_handler(CommandHandler("help", on_help, filters=groups & filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler("scan_links", on_scan_links, filters=groups & filters.UpdateType.MESSAGE))
     app.add_handler(MessageHandler(groups & filters.UpdateType.MESSAGE & SCAN_LINKS_TEXT, on_scan_links))
     app.add_handler(CommandHandler("hashtags", on_hashtags, filters=groups & filters.UpdateType.MESSAGE))

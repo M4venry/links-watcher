@@ -15,8 +15,11 @@ A Telegram bot for a private group (topics supported). It replies to messages th
 
 ## Commands
 
-All three commands take a while (they check every post still exists), so the bot first replies
+The bot fills in Telegram's `/` command menu on startup, so there's nothing to set up in BotFather.
+The list commands take a while (they check every post still exists), so the bot first replies
 `Scanning...` and then edits that message into the result.
+
+- **`/help`**: lists the commands below, each with a short description.
 
 - **`/scan_links`** (also accepts `/scan-links`): lists every link that is currently posted more than once
   in the group, with a link to each copy:
