@@ -24,11 +24,12 @@ The bot fills in Telegram's `/` command menu on startup, so no BotFather setup i
 | `/hashtag_links` | List each hashtag with the actual web links posted under it. |
 | `/hashtag_channel_links` | Same, with links to the Telegram posts instead. |
 
-The link-scanning commands verify each post still exists first (Telegram rate limits make
-this slow), so they reply `Scanning...` and edit in the result. Long results are split over
-several messages. While a scan runs, that message is refreshed every 10s with the elapsed time
-(`Scanning... 2m 30s`, and for `/scan_everything` also `120/340 posts checked`), so a long scan
-never looks stuck; when it ends the same message becomes the result, or
+The listing commands (`/repeated_links`, `/general_repeated_links`, `/hashtag_links`,
+`/hashtag_channel_links`) and `/scan_everything` verify each post still exists first (Telegram
+rate limits make this slow), so they reply `Scanning...` and edit in the result. Long results are
+split over several messages. While a scan runs, that message is refreshed every 10s with how many
+posts were checked and the elapsed time (`Scanning... 120/340 posts checked · 2m 30s`), so a slow
+scan never looks stuck; when it ends the same message becomes the result, or
 `Scan failed, please try again.` if it raised. Start and end are logged too
 (`Scan of chat ... started/done in ...`).
 

@@ -22,7 +22,7 @@ NO_REPEATS_TEXT = "No repeated links found."
 SCAN_HEADER = "Repeated links"
 NO_GENERAL_REPEATS_TEXT = "No repeated links found in General."
 GENERAL_SCAN_HEADER = "Repeated links in General"
-NO_TOPICS_TEXT = "This group has no topics, so it has no General chat. Use /scan_links instead."
+NO_TOPICS_TEXT = "This group has no topics, so it has no General chat. Use /repeated_links instead."
 NO_HASHTAGS_TEXT = "No hashtags found."
 NO_HASHTAG_LINKS_TEXT = "No links found under any hashtag."
 HASHTAGS_HEADER = "Hashtags"
@@ -180,6 +180,22 @@ class Checker:
             self.store.delete_warning(self.chat_id, source, "link")
 
 
+class _Progress:
+    """Run existence checks while reporting ``on_progress(done, total)`` after each of them."""
+
+    def __init__(self, total: int, report: Callable[[int, int], None] | None):
+        self.total = total
+        self.report = report
+        self.done = 0
+
+    async def alive(self, checker: Checker, message_id: int) -> bool:
+        alive = await checker.alive(message_id)
+        self.done += 1
+        if self.report is not None:
+            self.report(self.done, self.total)
+        return alive
+
+
 async def scan_repeats(
     store: Store,
     responder: Responder,
@@ -188,19 +204,23 @@ async def scan_repeats(
     *,
     forum: bool = False,
     general: bool = False,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> list[str]:
     """All links currently posted more than once, as reply texts (each under MAX_REPLY_LEN).
 
     In a forum, only the topics are scanned (General left out), or with ``general`` only General.
     Every copy is confirmed to still exist first; deleted messages are forgotten, as in ``handle``.
+    ``on_progress(done, total)`` reports how many copies have been checked so far.
     """
     if general and not forum:
         return [NO_TOPICS_TEXT]
     checker = Checker(store, responder, chat_id, username)
-    groups: list[tuple[str, list[MessageRef]]] = []
     where = ("general" if general else "topics") if forum else None
-    for raw, refs in store.repeated_links(chat_id, where=where):
-        alive = [ref for ref in refs if await checker.alive(ref.message_id)]
+    repeated = store.repeated_links(chat_id, where=where)
+    progress = _Progress(sum(len(refs) for _, refs in repeated), on_progress)
+    groups: list[tuple[str, list[MessageRef]]] = []
+    for raw, refs in repeated:
+        alive = [ref for ref in refs if await progress.alive(checker, ref.message_id)]
         if len(alive) > 1:
             groups.append((raw, alive))
 
@@ -218,6 +238,7 @@ async def list_hashtags(
     *,
     forum: bool = False,
     mode: HashtagMode = "posts",
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> list[str]:
     """Every hashtag in the chat, as reply texts, in one of three ``mode`` s:
 
@@ -229,12 +250,18 @@ async def list_hashtags(
     In a forum, the General topic is left out. ``"posts"`` and ``"urls"`` confirm every hashtag post
     still exists first and forget deleted ones, as in ``handle``. ``"counts"`` uses the stored counts
     as they are, and may still count a deleted post that nothing has run into yet.
+    ``on_progress(done, total)`` reports how many posts have been checked so far.
     """
     groups = store.all_hashtags(chat_id, topics_only=forum)
     if mode != "counts":
         checker = Checker(store, responder, chat_id, username)
-        groups = [(tag, [ref for ref in refs if await checker.alive(ref.message_id)]) for tag, refs in groups]
-        groups = [(tag, refs) for tag, refs in groups if refs]
+        progress = _Progress(sum(len(refs) for _, refs in groups), on_progress)
+        checked: list[tuple[str, list[MessageRef]]] = []
+        for tag, refs in groups:
+            alive = [ref for ref in refs if await progress.alive(checker, ref.message_id)]
+            if alive:
+                checked.append((tag, alive))
+        groups = checked
 
     if mode == "urls":
         blocks = _hashtag_url_blocks(store, chat_id, groups, topics_only=forum)

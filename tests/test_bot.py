@@ -489,7 +489,7 @@ def test_dismissed_link_warning_stays_gone_when_edit_only_removes_a_link(send, t
     assert send(12, [("url", "a.com"), " ", ("url", "b.com")]) == [f"{REPEATED_TEXT}\n{LINK}/10\n{LINK}/11"]
 
 
-# --- /scan_links ---------------------------------------------------------
+# --- /repeated_links -----------------------------------------------------
 
 
 @pytest.fixture
@@ -543,7 +543,7 @@ def fscan(store, tg):
     )
 
 
-def test_scan_links_leaves_out_general(send, fscan):
+def test_repeated_links_leaves_out_general(send, fscan):
     send(10, [("url", "a.com")], thread_id=3, forum=True)
     send(11, [("url", "a.com")], forum=True)  # General
     send(12, [("url", "b.com")], thread_id=3, forum=True)
@@ -552,7 +552,7 @@ def test_scan_links_leaves_out_general(send, fscan):
     assert fscan() == [f"Repeated links: 1\n\nb.com (2×)\n{LINK}/3/12\n{LINK}/7/13"]
 
 
-def test_scan_general_links_looks_only_in_general(send, fscan):
+def test_general_repeated_links_looks_only_in_general(send, fscan):
     send(10, [("url", "a.com")], thread_id=3, forum=True)
     send(11, [("url", "a.com")], forum=True)
     send(12, [("url", "b.com")], forum=True)
@@ -560,16 +560,27 @@ def test_scan_general_links_looks_only_in_general(send, fscan):
     assert fscan(general=True) == [f"Repeated links in General: 1\n\nb.com (2×)\n{LINK}/12\n{LINK}/13"]
 
 
-def test_scan_general_links_nothing_repeated(send, fscan):
+def test_general_repeated_links_nothing_repeated(send, fscan):
     send(10, [("url", "a.com")], thread_id=3, forum=True)
     send(11, [("url", "a.com")], forum=True)
     assert fscan(general=True) == [NO_GENERAL_REPEATS_TEXT]
 
 
-def test_scan_general_links_in_group_without_topics(send, store, tg):
+def test_general_repeated_links_in_group_without_topics(send, store, tg):
     send(10, [("url", "a.com")])
     send(11, [("url", "a.com")])
     assert asyncio.run(scan_repeats(store, tg.responder(0), CHAT_ID, None, general=True)) == [NO_TOPICS_TEXT]
+
+
+def test_scan_repeats_reports_progress_for_every_copy_it_checks(send, store, tg):
+    send(10, [("url", "a.com")])
+    send(11, [("url", "a.com")])
+    send(12, [("url", "a.com"), " ", ("url", "b.com")])
+    seen = []
+    asyncio.run(
+        scan_repeats(store, tg.responder(0), CHAT_ID, None, on_progress=lambda d, t: seen.append((d, t)))
+    )
+    assert seen == [(1, 3), (2, 3), (3, 3)]  # only the repeated link's copies, which is all it checks
 
 
 def test_scan_splits_long_output(send, scan):
@@ -590,6 +601,30 @@ def tags(store, tg):
     return lambda forum=True, mode="posts": asyncio.run(
         list_hashtags(store, tg.responder(0), CHAT_ID, None, forum=forum, mode=mode)
     )
+
+
+def test_hashtags_query_reports_progress_for_every_post_it_checks(send, store, tg):
+    send(10, [("hashtag", "#a"), " ", ("url", "a.com")])
+    send(11, [("hashtag", "#b")])
+    seen = []
+    asyncio.run(
+        list_hashtags(
+            store, tg.responder(0), CHAT_ID, None, mode="urls", on_progress=lambda d, t: seen.append((d, t))
+        )
+    )
+    assert seen == [(1, 2), (2, 2)]
+
+
+def test_hashtag_counts_does_no_checks_so_reports_nothing(send, store, tg):
+    send(10, [("hashtag", "#a")])
+    seen = []
+    tg.checks.clear()
+    asyncio.run(
+        list_hashtags(
+            store, tg.responder(0), CHAT_ID, None, mode="counts", on_progress=lambda d, t: seen.append((d, t))
+        )
+    )
+    assert (seen, tg.checks) == ([], [])
 
 
 def test_hashtags_none(send, tags):
@@ -890,11 +925,11 @@ def test_hashtag_commands_use_their_own_listing_mode(store, monkeypatch):
 
     modes = []
 
-    async def fake_list_hashtags(store, responder, chat_id, username, *, forum=False, mode="posts"):
+    async def fake_list_hashtags(store, responder, chat_id, username, *, forum=False, mode="posts", **kwargs):
         modes.append(mode)
         return ["result"]
 
-    async def fake_run_scan(responder, chat_id, scan):
+    async def fake_run_scan(responder, chat_id, scan, **kwargs):
         await scan()
 
     monkeypatch.setattr(bot_module, "list_hashtags", fake_list_hashtags)
@@ -915,6 +950,48 @@ def test_hashtag_commands_use_their_own_listing_mode(store, monkeypatch):
     asyncio.run(bot_module.on_hashtag_links(update, context))
     asyncio.run(bot_module.on_hashtag_channel_links(update, context))
     assert modes == ["counts", "urls", "posts"]
+
+
+def test_every_slow_command_tells_the_ticker_how_many_posts_were_checked(store, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    details = []
+
+    async def fake_scan_repeats(store, responder, chat_id, username, *, on_progress, **kwargs):
+        on_progress(2, 5)
+        return ["result"]
+
+    async def fake_list_hashtags(store, responder, chat_id, username, *, on_progress, **kwargs):
+        on_progress(3, 7)
+        return ["result"]
+
+    async def fake_run_scan(responder, chat_id, scan, **kwargs):
+        await scan()
+        details.append(kwargs["detail"]())
+
+    monkeypatch.setattr(bot_module, "run_scan", fake_run_scan)
+    monkeypatch.setattr(bot_module, "scan_repeats", fake_scan_repeats)
+    monkeypatch.setattr(bot_module, "list_hashtags", fake_list_hashtags)
+
+    class FakeMessage:
+        chat = make_message(1, []).chat
+
+        async def reply_text(self, text, **kwargs):
+            return SimpleNamespace(message_id=1)
+
+    context = SimpleNamespace(
+        bot=None,
+        bot_data={"store": store, "allowed_chats": set(), "seen_chats": set(), "lock": asyncio.Lock()},
+    )
+    update = SimpleNamespace(effective_message=FakeMessage())
+    for handler in (
+        bot_module.on_repeated_links,
+        bot_module.on_general_repeated_links,
+        bot_module.on_hashtag_links,
+        bot_module.on_hashtag_channel_links,
+    ):
+        asyncio.run(handler(update, context))
+    assert details == ["2/5 posts checked", "2/5 posts checked", "3/7 posts checked", "3/7 posts checked"]
 
 
 def test_message_link_formats():

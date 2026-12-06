@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import timedelta
 
 from telegram import Bot, BotCommand, LinkPreviewOptions, Message, MessageEntity, Update
@@ -160,6 +161,20 @@ def _duration(seconds: float) -> str:
     return f"{hours}h {minutes:02d}m"
 
 
+@dataclass
+class ScanProgress:
+    """What a scan's existence checks have reached so far, shown while it runs."""
+
+    done: int = 0
+    total: int = 0
+
+    def __call__(self, done: int, total: int) -> None:  # handed to scan_*/sweep_all as on_progress
+        self.done, self.total = done, total
+
+    def text(self) -> str | None:  # handed to run_scan as detail; nothing to say before the first check
+        return f"{self.done}/{self.total} posts checked" if self.total else None
+
+
 async def _cancel(task: asyncio.Task) -> None:
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
@@ -214,12 +229,13 @@ async def run_scan(
         await responder.reply(text)
 
 
-async def _scan_links(update: Update, context: ContextTypes.DEFAULT_TYPE, general: bool) -> None:
+async def _repeated_links(update: Update, context: ContextTypes.DEFAULT_TYPE, general: bool) -> None:
     message = update.effective_message
     if not message or not _allowed(context, message.chat.id):
         return
     responder = TelegramResponder(context.bot, message)
     chat = message.chat
+    progress = ScanProgress()
 
     async def scan() -> list[str]:
         async with context.bot_data["lock"]:
@@ -230,19 +246,20 @@ async def _scan_links(update: Update, context: ContextTypes.DEFAULT_TYPE, genera
                 chat.username,
                 forum=bool(chat.is_forum),
                 general=general,
+                on_progress=progress,
             )
 
-    await run_scan(responder, chat.id, scan)
+    await run_scan(responder, chat.id, scan, detail=progress.text)
 
 
-async def on_scan_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/scan_links (or /scan-links): list every link posted more than once in the topics (not General)."""
-    await _scan_links(update, context, general=False)
+async def on_repeated_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/repeated_links (or /repeated-links): list every link posted more than once in the topics."""
+    await _repeated_links(update, context, general=False)
 
 
-async def on_scan_general_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/scan_general_links: list every link posted more than once in the General topic."""
-    await _scan_links(update, context, general=True)
+async def on_general_repeated_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/general_repeated_links: list every link posted more than once in the General topic."""
+    await _repeated_links(update, context, general=True)
 
 
 async def _hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: HashtagMode) -> None:
@@ -251,6 +268,7 @@ async def _hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: Ha
         return
     responder = TelegramResponder(context.bot, message)
     chat = message.chat
+    progress = ScanProgress()
 
     async def scan() -> list[str]:
         async with context.bot_data["lock"]:
@@ -261,13 +279,14 @@ async def _hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: Ha
                 chat.username,
                 forum=bool(chat.is_forum),
                 mode=mode,
+                on_progress=progress,
             )
 
     if mode == "counts":  # no existence checks, so it's instant: no "Scanning..." placeholder
         for text in await scan():
             await responder.reply(text)
     else:
-        await run_scan(responder, chat.id, scan)
+        await run_scan(responder, chat.id, scan, detail=progress.text)
 
 
 async def on_hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -295,11 +314,7 @@ async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE)
     store: Store = context.bot_data["store"]
     archive_dir = context.bot_data["archive_dir"]
     lock: asyncio.Lock = context.bot_data["lock"]
-    progress = {"done": 0, "total": 0}
-
-    def detail() -> str | None:
-        total = progress["total"]
-        return f"{progress['done']}/{total} posts checked" if total else None
+    progress = ScanProgress()
 
     async def scan() -> list[str]:
         async with lock:
@@ -307,13 +322,7 @@ async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE)
             files = import_archive_dir(store, archive_dir, force=True)
             restored = len(store.all_message_ids(chat.id)) - before
         checked, forgotten = await sweep_all(
-            store,
-            responder,
-            chat.id,
-            chat.username,
-            pause=FULL_SCAN_PAUSE,
-            lock=lock,
-            on_progress=lambda done, total: progress.update(done=done, total=total),
+            store, responder, chat.id, chat.username, pause=FULL_SCAN_PAUSE, lock=lock, on_progress=progress
         )
         links, tags = store.stats(chat.id)
         posts = len(store.all_message_ids(chat.id))
@@ -324,14 +333,17 @@ async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE)
             f"Now tracking: {posts} posts, {links} distinct links, {tags} hashtags."
         ]
 
-    await run_scan(responder, chat.id, scan, detail=detail)
+    await run_scan(responder, chat.id, scan, detail=progress.text)
 
 
 # Shown by /help, and sent to Telegram at startup for the "/" command menu.
 COMMANDS = [
     ("help", "Show the bot's commands"),
-    ("scan_links", "List every link posted more than once in the topics, with a link to each copy"),
-    ("scan_general_links", "List every link posted more than once in General, with a link to each copy"),
+    ("repeated_links", "List every link posted more than once in the topics, with a link to each copy"),
+    (
+        "general_repeated_links",
+        "List every link posted more than once in General, with a link to each copy",
+    ),
     ("scan_everything", "Rebuild from the chat exports and check every stored post still exists"),
     ("hashtags", "List every hashtag used in the topics, with how many posts use it"),
     ("hashtag_links", "List every hashtag with the web links posted under it"),
@@ -353,8 +365,8 @@ async def on_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await TelegramResponder(context.bot, message).reply(HELP_TEXT)
 
 
-# Telegram command names can't contain "-", so "/scan-links" arrives as plain text.
-SCAN_LINKS_TEXT = filters.Regex(r"^/scan-links(@\w+)?\s*$")
+# Telegram command names can't contain "-", so "/repeated-links" arrives as plain text.
+REPEATED_LINKS_TEXT = filters.Regex(r"^/repeated-links(@\w+)?\s*$")
 
 
 async def initial_sweep(app: Application) -> None:
@@ -436,10 +448,16 @@ def build_app(
     groups = filters.ChatType.GROUPS
     # Registered before the catch-all so a command isn't also treated as a regular message.
     app.add_handler(CommandHandler("help", on_help, filters=groups & filters.UpdateType.MESSAGE))
-    app.add_handler(CommandHandler("scan_links", on_scan_links, filters=groups & filters.UpdateType.MESSAGE))
-    app.add_handler(MessageHandler(groups & filters.UpdateType.MESSAGE & SCAN_LINKS_TEXT, on_scan_links))
     app.add_handler(
-        CommandHandler("scan_general_links", on_scan_general_links, filters=groups & filters.UpdateType.MESSAGE)
+        CommandHandler("repeated_links", on_repeated_links, filters=groups & filters.UpdateType.MESSAGE)
+    )
+    app.add_handler(
+        MessageHandler(groups & filters.UpdateType.MESSAGE & REPEATED_LINKS_TEXT, on_repeated_links)
+    )
+    app.add_handler(
+        CommandHandler(
+            "general_repeated_links", on_general_repeated_links, filters=groups & filters.UpdateType.MESSAGE
+        )
     )
     app.add_handler(
         CommandHandler("scan_everything", on_scan_everything, filters=groups & filters.UpdateType.MESSAGE)
