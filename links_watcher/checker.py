@@ -9,7 +9,7 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass, field
-from typing import Iterable, Literal, Protocol
+from typing import Callable, Iterable, Literal, Protocol
 
 from .normalize import clickable_url, normalize_hashtag, normalize_url
 from .store import GENERAL_TOPIC_ID, MessageRef, Store, Warning
@@ -298,20 +298,25 @@ async def sweep_all(
     *,
     pause: float = 0.0,
     lock: asyncio.Lock | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[int, int]:
     """Confirm every stored post in a chat still exists; forget the deleted ones.
 
     Returns (checked, forgotten). Unlike ``recheck`` this looks at *all* posts, not just warned ones,
     which is what a rebuilt database needs. The lock is taken one message at a time so new messages
     aren't blocked while the (slow) Telegram calls happen; ``pause`` spaces those calls out.
+    ``on_progress(done, total)`` is called after each post, so a caller can show how far it got.
     """
     checker = Checker(store, responder, chat_id, username)
     guard = lock or contextlib.nullcontext()
-    for message_id in store.all_message_ids(chat_id):
+    message_ids = store.all_message_ids(chat_id)
+    for done, message_id in enumerate(message_ids, 1):
         if pause:
             await asyncio.sleep(pause)
         async with guard:
             await checker.alive(message_id)
+        if on_progress is not None:
+            on_progress(done, len(message_ids))
     return len(checker.cache), sum(1 for alive in checker.cache.values() if not alive)
 
 

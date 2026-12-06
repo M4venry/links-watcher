@@ -26,7 +26,11 @@ The bot fills in Telegram's `/` command menu on startup, so no BotFather setup i
 
 The link-scanning commands verify each post still exists first (Telegram rate limits make
 this slow), so they reply `Scanning...` and edit in the result. Long results are split over
-several messages.
+several messages. While a scan runs, that message is refreshed every 10s with the elapsed time
+(`Scanning... 2m 30s`, and for `/scan_everything` also `120/340 posts checked`), so a long scan
+never looks stuck; when it ends the same message becomes the result, or
+`Scan failed, please try again.` if it raised. Start and end are logged too
+(`Scan of chat ... started/done in ...`).
 
 The **General** topic is excluded from hashtag checks: tags posted there are never flagged
 and don't count as uses, so a tag listed there still counts as new the first time it's used

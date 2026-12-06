@@ -15,6 +15,7 @@ from links_watcher.bot import (
     SCAN_FAILED_TEXT,
     SCANNING_TEXT,
     TelegramResponder,
+    _duration,
     _is_missing,
     build_app,
     extract,
@@ -745,6 +746,16 @@ def test_sweep_all_on_empty_store(store, tg):
     assert tg.checks == []
 
 
+def test_sweep_all_reports_progress_after_every_post(send, store, tg):
+    send(10, [("url", "a.com")])
+    send(11, [("hashtag", "#x")])
+    seen = []
+    asyncio.run(
+        sweep_all(store, tg.responder(0), CHAT_ID, None, on_progress=lambda d, t: seen.append((d, t)))
+    )
+    assert seen == [(1, 2), (2, 2)]
+
+
 def test_scan_everything_reimports_then_sweeps(store, monkeypatch, tmp_path):
     from links_watcher import bot as bot_module
 
@@ -754,12 +765,15 @@ def test_scan_everything_reimports_then_sweeps(store, monkeypatch, tmp_path):
         calls.append(("import", str(directory), force))
         return 2
 
-    async def fake_sweep(store, responder, chat_id, username, *, pause=0.0, lock=None):
+    async def fake_sweep(store, responder, chat_id, username, *, pause=0.0, lock=None, on_progress=None):
         calls.append(("sweep", chat_id, pause, lock is not None))
+        if on_progress is not None:
+            on_progress(94, 94)
         return 94, 1
 
-    async def fake_run_scan(responder, chat_id, scan):
+    async def fake_run_scan(responder, chat_id, scan, **kwargs):
         calls.append(("reply", await scan()))
+        assert kwargs["detail"]() == "94/94 posts checked"
 
     monkeypatch.setattr(bot_module, "import_archive_dir", fake_import)
     monkeypatch.setattr(bot_module, "sweep_all", fake_sweep)
@@ -809,6 +823,50 @@ def test_run_scan_reports_failure(tg):
     with pytest.raises(RuntimeError):
         asyncio.run(run_scan(tg.responder(5), CHAT_ID, scan))
     assert tg.warnings_for(5) == [SCAN_FAILED_TEXT]
+
+
+def test_duration_formats_elapsed_time():
+    assert [_duration(s) for s in (0, 45, 59)] == ["0s", "45s", "59s"]
+    assert [_duration(s) for s in (60, 125, 3599)] == ["1m 00s", "2m 05s", "59m 59s"]
+    assert [_duration(s) for s in (3600, 3900)] == ["1h 00m", "1h 05m"]
+
+
+def test_run_scan_keeps_showing_progress_while_it_runs(tg):
+    seen = []
+
+    async def scan():
+        await asyncio.sleep(0.05)
+        seen.extend(tg.warnings_for(5))
+        return ["done"]
+
+    asyncio.run(run_scan(tg.responder(5), CHAT_ID, scan, detail=lambda: "3/10 posts checked", tick=0.01))
+    assert seen[0].startswith(f"{SCANNING_TEXT} 3/10 posts checked · ")
+    assert tg.warnings_for(5) == ["done"]
+
+
+def test_run_scan_shows_elapsed_time_without_detail(tg):
+    seen = []
+
+    async def scan():
+        await asyncio.sleep(0.05)
+        seen.extend(tg.warnings_for(5))
+        return ["done"]
+
+    asyncio.run(run_scan(tg.responder(5), CHAT_ID, scan, tick=0.01))
+    assert seen[0].startswith(f"{SCANNING_TEXT} 0s")
+
+
+def test_run_scan_stops_updating_once_the_result_is_in(tg):
+    async def scan():
+        await asyncio.sleep(0.03)
+        return ["result"]
+
+    async def main():
+        await run_scan(tg.responder(5), CHAT_ID, scan, tick=0.01)
+        await asyncio.sleep(0.05)  # a stray tick now would overwrite the result
+
+    asyncio.run(main())
+    assert tg.warnings_for(5) == ["result"]
 
 
 # --- misc ----------------------------------------------------------------

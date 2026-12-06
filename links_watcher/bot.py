@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 
 from telegram import Bot, BotCommand, LinkPreviewOptions, Message, MessageEntity, Update
@@ -142,20 +144,69 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 SCANNING_TEXT = "Scanning..."
 SCAN_FAILED_TEXT = "Scan failed, please try again."
+# How often the "Scanning..." message is refreshed; a full scan can take many minutes.
+SCAN_TICK = 10.0
 
 
-async def run_scan(responder: TelegramResponder, chat_id: int, scan) -> None:
+def _duration(seconds: float) -> str:
+    """Elapsed time as "45s", "2m 05s" or "1h 05m"."""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {seconds:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+async def _cancel(task: asyncio.Task) -> None:
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def run_scan(
+    responder: TelegramResponder,
+    chat_id: int,
+    scan: Callable[[], Awaitable[list[str]]],
+    *,
+    detail: Callable[[], str | None] | None = None,
+    tick: float = SCAN_TICK,
+) -> None:
     """Post "Scanning..." at once, then turn it into the first page of ``await scan()``.
 
-    The existence checks behind a scan take a while; this shows the command was received.
-    Further pages are sent as new replies.
+    The existence checks behind a scan take a while; this shows the command was received, and a
+    ticker keeps editing the placeholder with the elapsed time (plus ``detail()``, when the scan can
+    report progress) so a slow scan never looks stuck. Further pages are sent as new replies.
     """
+    log.info("Scan of chat %s started", chat_id)
     placeholder = await responder.reply(SCANNING_TEXT)
+    started = time.monotonic()
+
+    def status() -> str:
+        extra = detail() if detail is not None else None
+        elapsed = _duration(time.monotonic() - started)
+        return f"{SCANNING_TEXT} {extra} · {elapsed}" if extra else f"{SCANNING_TEXT} {elapsed}"
+
+    async def ticker() -> None:
+        while True:
+            await asyncio.sleep(tick)
+            try:
+                await responder.edit(chat_id, placeholder, status())
+            except Exception as err:  # never let the indicator take the scan down with it
+                log.info("Could not update the scan progress message (%s)", err)
+
+    ticks = asyncio.create_task(ticker())
     try:
         texts = await scan()
     except Exception:
+        await _cancel(ticks)
+        log.exception("Scan of chat %s failed after %s", chat_id, _duration(time.monotonic() - started))
         await responder.edit(chat_id, placeholder, SCAN_FAILED_TEXT)
         raise
+    await _cancel(ticks)
+    log.info("Scan of chat %s done in %s", chat_id, _duration(time.monotonic() - started))
     first, *rest = texts
     if not await responder.edit(chat_id, placeholder, first):
         await responder.reply(first)
@@ -244,6 +295,11 @@ async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE)
     store: Store = context.bot_data["store"]
     archive_dir = context.bot_data["archive_dir"]
     lock: asyncio.Lock = context.bot_data["lock"]
+    progress = {"done": 0, "total": 0}
+
+    def detail() -> str | None:
+        total = progress["total"]
+        return f"{progress['done']}/{total} posts checked" if total else None
 
     async def scan() -> list[str]:
         async with lock:
@@ -251,7 +307,13 @@ async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE)
             files = import_archive_dir(store, archive_dir, force=True)
             restored = len(store.all_message_ids(chat.id)) - before
         checked, forgotten = await sweep_all(
-            store, responder, chat.id, chat.username, pause=FULL_SCAN_PAUSE, lock=lock
+            store,
+            responder,
+            chat.id,
+            chat.username,
+            pause=FULL_SCAN_PAUSE,
+            lock=lock,
+            on_progress=lambda done, total: progress.update(done=done, total=total),
         )
         links, tags = store.stats(chat.id)
         posts = len(store.all_message_ids(chat.id))
@@ -262,7 +324,7 @@ async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE)
             f"Now tracking: {posts} posts, {links} distinct links, {tags} hashtags."
         ]
 
-    await run_scan(responder, chat.id, scan)
+    await run_scan(responder, chat.id, scan, detail=detail)
 
 
 # Shown by /help, and sent to Telegram at startup for the "/" command menu.
