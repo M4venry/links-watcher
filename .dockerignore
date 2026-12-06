@@ -2,6 +2,6 @@
 # so the bot can import old chat exports on startup.
 *
 !pyproject.toml
-!link_watcher
+!links_watcher
 !archive
 **/__pycache__

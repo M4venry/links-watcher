@@ -1,5 +1,5 @@
 [project]
-name = "link-watcher"
+name = "links-watcher"
 version = "0.1.0"
 description = "Telegram group bot that flags repeated links and brand-new hashtags"
 requires-python = ">=3.11"
@@ -9,15 +9,15 @@ dependencies = ["python-telegram-bot==22.5"]
 dev = ["pytest>=8"]
 
 [project.scripts]
-link-watcher = "link_watcher.bot:main"
-link-watcher-import = "link_watcher.import_export:main"
+links-watcher = "links_watcher.bot:main"
+links-watcher-import = "links_watcher.import_export:main"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["link_watcher"]
+packages = ["links_watcher"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

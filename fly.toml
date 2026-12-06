@@ -1,16 +1,16 @@
-# Change `app` to a globally unique name (or let `fly launch --no-deploy` pick one).
-app = "link-watcher-bot"
+# The Fly app name (globally unique). Matches the project and the bot, @links_watcher_bot.
+app = "links-watcher"
 primary_region = "ams"
 
 [build]
 
 [env]
-  DB_PATH = "/data/link_watcher.db"
+  DB_PATH = "/data/links_watcher.db"
   LOG_LEVEL = "INFO"
 
 # SQLite lives on this volume so history survives deploys/restarts.
 [mounts]
-  source = "link_watcher_data"
+  source = "links_watcher_data"
   destination = "/data"
 
 # No [http_service]: the bot uses long polling, so it needs no public port and

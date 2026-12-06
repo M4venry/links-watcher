@@ -6,18 +6,21 @@ import asyncio
 import logging
 import os
 import time
+from datetime import timedelta
 
 from telegram import Bot, BotCommand, LinkPreviewOptions, Message, MessageEntity, Update
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from .checker import Incoming, handle, list_hashtags, recheck, scan_repeats
+from .checker import HashtagMode, Incoming, handle, list_hashtags, recheck, scan_repeats, sweep_all
 from .import_export import import_archive_dir
 from .store import Store
 
-log = logging.getLogger("link_watcher")
+log = logging.getLogger("links_watcher")
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+# Telegram rate-limits reactions hard; a full scan must stay under that limit or wait it out.
+FULL_SCAN_PAUSE = 3.0
 
 
 def extract(message: Message) -> tuple[list[str], list[str]]:
@@ -51,6 +54,11 @@ def to_incoming(message: Message) -> Incoming:
     )
 
 
+def _seconds(retry_after: float | timedelta) -> float:
+    """python-telegram-bot gives RetryAfter either seconds or a timedelta."""
+    return retry_after.total_seconds() if isinstance(retry_after, timedelta) else float(retry_after)
+
+
 def _is_missing(err: BadRequest) -> bool:
     text = err.message.lower()
     return "message" in text and ("not found" in text or "invalid" in text) and "chat" not in text
@@ -64,17 +72,27 @@ class TelegramResponder:
     async def message_exists(self, chat_id: int, message_id: int) -> bool:
         # The Bot API has no "get message". Clearing the bot's own (non-existent)
         # reaction is invisible to users but fails if the message was deleted.
-        try:
-            await self.bot.set_message_reaction(chat_id, message_id, reaction=[])
-            return True
-        except BadRequest as err:
-            if _is_missing(err):
-                return False
-            log.warning("Existence check for %s inconclusive (%s); assuming it exists", message_id, err)
-            return True
-        except TelegramError as err:
-            log.warning("Existence check for %s failed (%s); assuming it exists", message_id, err)
-            return True
+        for _ in range(3):
+            try:
+                await self.bot.set_message_reaction(chat_id, message_id, reaction=[])
+                return True
+            except BadRequest as err:
+                if _is_missing(err):
+                    return False
+                # "Reaction_empty" means Telegram found the post but had nothing to clear.
+                if "reaction_empty" in err.message.lower():
+                    return True
+                log.warning("Existence check for %s inconclusive (%s); assuming it exists", message_id, err)
+                return True
+            except RetryAfter as err:
+                wait = _seconds(err.retry_after) + 1
+                log.info("Existence check for %s rate limited; retrying in %ss", message_id, wait)
+                await asyncio.sleep(wait)
+            except TelegramError as err:
+                log.warning("Existence check for %s failed (%s); assuming it exists", message_id, err)
+                return True
+        log.warning("Existence check for %s still rate limited; assuming it exists", message_id)
+        return True
 
     async def reply(self, text: str) -> int:
         # Replying keeps the warning inside the same topic automatically.
@@ -176,7 +194,7 @@ async def on_scan_general_links(update: Update, context: ContextTypes.DEFAULT_TY
     await _scan_links(update, context, general=True)
 
 
-async def _hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE, links: bool) -> None:
+async def _hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: HashtagMode) -> None:
     message = update.effective_message
     if not message or not _allowed(context, message.chat.id):
         return
@@ -191,20 +209,60 @@ async def _hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE, links: b
                 chat.id,
                 chat.username,
                 forum=bool(chat.is_forum),
-                links=links,
+                mode=mode,
             )
 
-    await run_scan(responder, chat.id, scan)
+    if mode == "counts":  # no existence checks, so it's instant: no "Scanning..." placeholder
+        for text in await scan():
+            await responder.reply(text)
+    else:
+        await run_scan(responder, chat.id, scan)
 
 
 async def on_hashtags(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/hashtags: list every hashtag and how many posts use it (General topic left out)."""
-    await _hashtags(update, context, links=False)
+    await _hashtags(update, context, "counts")
 
 
 async def on_hashtag_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/hashtag_links: list every hashtag with a link to each post using it (General topic left out)."""
-    await _hashtags(update, context, links=True)
+    """/hashtag_links: list the actual web links posted under each hashtag (General topic left out)."""
+    await _hashtags(update, context, "urls")
+
+
+async def on_hashtag_channel_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/hashtag_channel_links: list every hashtag with a link to each post using it (General left out)."""
+    await _hashtags(update, context, "posts")
+
+
+async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/scan_everything: rebuild from the chat exports, then verify every stored post still exists."""
+    message = update.effective_message
+    if not message or not _allowed(context, message.chat.id):
+        return
+    responder = TelegramResponder(context.bot, message)
+    chat = message.chat
+    store: Store = context.bot_data["store"]
+    archive_dir = context.bot_data["archive_dir"]
+    lock: asyncio.Lock = context.bot_data["lock"]
+
+    async def scan() -> list[str]:
+        async with lock:
+            before = len(store.all_message_ids(chat.id))
+            files = import_archive_dir(store, archive_dir, force=True)
+            restored = len(store.all_message_ids(chat.id)) - before
+        checked, forgotten = await sweep_all(
+            store, responder, chat.id, chat.username, pause=FULL_SCAN_PAUSE, lock=lock
+        )
+        links, tags = store.stats(chat.id)
+        posts = len(store.all_message_ids(chat.id))
+        return [
+            "Full scan done.\n\n"
+            f"Exports re-read: {files} ({restored} posts restored)\n"
+            f"Posts checked: {checked}; deleted posts forgotten: {forgotten}\n"
+            f"Now tracking: {posts} posts, {links} distinct links, {tags} hashtags."
+        ]
+
+    await run_scan(responder, chat.id, scan)
 
 
 # Shown by /help, and sent to Telegram at startup for the "/" command menu.
@@ -212,8 +270,10 @@ COMMANDS = [
     ("help", "Show the bot's commands"),
     ("scan_links", "List every link posted more than once in the topics, with a link to each copy"),
     ("scan_general_links", "List every link posted more than once in General, with a link to each copy"),
+    ("scan_everything", "Rebuild from the chat exports and check every stored post still exists"),
     ("hashtags", "List every hashtag used in the topics, with how many posts use it"),
-    ("hashtag_links", "List every hashtag used in the topics, with a link to each post"),
+    ("hashtag_links", "List every hashtag with the web links posted under it"),
+    ("hashtag_channel_links", "List every hashtag used in the topics, with a link to each post"),
 ]
 
 HELP_TEXT = (
@@ -233,6 +293,28 @@ async def on_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 # Telegram command names can't contain "-", so "/scan-links" arrives as plain text.
 SCAN_LINKS_TEXT = filters.Regex(r"^/scan-links(@\w+)?\s*$")
+
+
+async def initial_sweep(app: Application) -> None:
+    """A brand-new database was seeded from the exports: verify every imported post once.
+
+    Bots can't read chat history, so the exports are all we have of the topics. This pass drops
+    posts deleted since the export and re-points any warnings that referred to them.
+    """
+    store: Store = app.bot_data["store"]
+    responder = TelegramResponder(app.bot)
+    for chat_id in store.chat_ids():
+        try:
+            username = (await app.bot.get_chat(chat_id)).username
+            checked, forgotten = await sweep_all(
+                store, responder, chat_id, username, pause=FULL_SCAN_PAUSE, lock=app.bot_data["lock"]
+            )
+            log.info(
+                "Initial full scan of chat %s: %d posts checked, %d deleted ones forgotten",
+                chat_id, checked, forgotten,
+            )
+        except Exception:
+            log.exception("Initial full scan of chat %s failed", chat_id)
 
 
 async def recheck_loop(app: Application, interval: float, days: float, pause: float = 0.2) -> None:
@@ -258,7 +340,14 @@ def parse_chat_ids(raw: str) -> set[int]:
 
 
 def build_app(
-    token: str, store: Store, allowed_chats: set[int], recheck_minutes: float = 0, recheck_days: float = 7
+    token: str,
+    store: Store,
+    allowed_chats: set[int],
+    recheck_minutes: float = 0,
+    recheck_days: float = 7,
+    *,
+    archive_dir: str = "archive",
+    initial_scan: bool = False,
 ) -> Application:
     background: list[asyncio.Task] = []
 
@@ -267,6 +356,9 @@ def build_app(
             await app.bot.set_my_commands([BotCommand(name, desc) for name, desc in COMMANDS])
         except TelegramError as err:
             log.warning("Could not set the command menu (%s)", err)
+        if initial_scan:
+            log.info("Fresh database: running a full scan of the posts imported from the exports")
+            background.append(asyncio.create_task(initial_sweep(app)))
         if recheck_minutes > 0:
             background.append(asyncio.create_task(recheck_loop(app, recheck_minutes * 60, recheck_days)))
 
@@ -277,6 +369,7 @@ def build_app(
     app = Application.builder().token(token).post_init(start_recheck).post_stop(stop_recheck).build()
     app.bot_data["store"] = store
     app.bot_data["allowed_chats"] = allowed_chats
+    app.bot_data["archive_dir"] = archive_dir
     app.bot_data["lock"] = asyncio.Lock()  # one handler or sweep step touches the db/warnings at a time
     groups = filters.ChatType.GROUPS
     # Registered before the catch-all so a command isn't also treated as a regular message.
@@ -286,9 +379,17 @@ def build_app(
     app.add_handler(
         CommandHandler("scan_general_links", on_scan_general_links, filters=groups & filters.UpdateType.MESSAGE)
     )
+    app.add_handler(
+        CommandHandler("scan_everything", on_scan_everything, filters=groups & filters.UpdateType.MESSAGE)
+    )
     app.add_handler(CommandHandler("hashtags", on_hashtags, filters=groups & filters.UpdateType.MESSAGE))
     app.add_handler(
         CommandHandler("hashtag_links", on_hashtag_links, filters=groups & filters.UpdateType.MESSAGE)
+    )
+    app.add_handler(
+        CommandHandler(
+            "hashtag_channel_links", on_hashtag_channel_links, filters=groups & filters.UpdateType.MESSAGE
+        )
     )
     app.add_handler(
         MessageHandler(groups & (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE), on_message)
@@ -303,7 +404,7 @@ def main() -> None:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     token = os.environ["BOT_TOKEN"]
-    db_path = os.environ.get("DB_PATH", "data/link_watcher.db")
+    db_path = os.environ.get("DB_PATH", "data/links_watcher.db")
     archive_dir = os.environ.get("ARCHIVE_DIR", "archive")
     allowed = parse_chat_ids(os.environ.get("ALLOWED_CHAT_IDS", ""))
     recheck_minutes = float(os.environ.get("RECHECK_MINUTES", "10"))
@@ -313,8 +414,13 @@ def main() -> None:
     log.info("Starting, db=%s archive=%s allowed_chats=%s", db_path, archive_dir, sorted(allowed) or "any")
 
     store = Store(db_path)
-    import_archive_dir(store, archive_dir)
-    app = build_app(token, store, allowed, recheck_minutes, recheck_days)
+    fresh = store.is_empty()  # before importing, so a lost database gets a one-off full scan
+    imported = import_archive_dir(store, archive_dir)
+    log.info("Startup archive import: %d export(s) read, fresh database=%s", imported, fresh)
+    app = build_app(
+        token, store, allowed, recheck_minutes, recheck_days,
+        archive_dir=archive_dir, initial_scan=fresh,
+    )
     app.run_polling(allowed_updates=[Update.MESSAGE, Update.EDITED_MESSAGE])
 
 

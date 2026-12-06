@@ -86,6 +86,27 @@ class Store:
 
     # --- lookups ---------------------------------------------------------
 
+    def all_message_ids(self, chat_id: int) -> list[int]:
+        """Every message with a link or a hashtag, oldest first."""
+        rows = self.db.execute(
+            "SELECT message_id FROM links WHERE chat_id = ? UNION "
+            "SELECT message_id FROM hashtags WHERE chat_id = ? ORDER BY message_id",
+            (chat_id, chat_id),
+        )
+        return [row[0] for row in rows]
+
+    def chat_ids(self) -> list[int]:
+        """Chats with any stored history (used by the first-run full scan)."""
+        rows = self.db.execute("SELECT chat_id FROM links UNION SELECT chat_id FROM hashtags ORDER BY chat_id")
+        return [row[0] for row in rows]
+
+    def is_empty(self) -> bool:
+        """No history, warnings or imports yet: a brand-new database."""
+        return not any(
+            self.db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+            for table in ("links", "hashtags", "warnings", "imports")
+        )
+
     def link_candidates(self, chat_id: int, key: str, before_message_id: int) -> list[MessageRef]:
         """Earlier messages containing this link, oldest first."""
         rows = self.db.execute(
@@ -122,6 +143,28 @@ class Store:
         for tag, message_id, thread_id in rows:
             groups.setdefault(tag, []).append(MessageRef(message_id, thread_id))
         return list(groups.items())
+
+    def hashtag_urls(
+        self, chat_id: int, *, topics_only: bool = False
+    ) -> dict[str, list[tuple[int, str, str]]]:
+        """Every hashtag's links, as (message id, canonical key, raw url), posts oldest first.
+
+        Tags whose posts contain no links are left out. ``topics_only`` leaves out a forum's General
+        topic. Links from a post are shared by every hashtag that post used.
+        """
+        scope = (
+            f" AND COALESCE(h.thread_id, {GENERAL_TOPIC_ID}) != {GENERAL_TOPIC_ID}" if topics_only else ""
+        )
+        rows = self.db.execute(
+            "SELECT h.tag, h.message_id, l.url_key, l.raw_url FROM hashtags h "
+            "JOIN links l ON l.chat_id = h.chat_id AND l.message_id = h.message_id "
+            f"WHERE h.chat_id = ?{scope} ORDER BY h.tag, h.message_id, l.rowid",
+            (chat_id,),
+        )
+        groups: dict[str, list[tuple[int, str, str]]] = {}
+        for tag, message_id, key, raw in rows:
+            groups.setdefault(tag, []).append((message_id, key, raw))
+        return groups
 
     def repeated_links(self, chat_id: int, *, where: str | None = None) -> list[tuple[str, list[MessageRef]]]:
         """Every link stored more than once, as (raw url of first post, messages oldest first).

@@ -1,7 +1,7 @@
 import json
 
-from link_watcher.import_export import import_archive_dir, import_export, main
-from link_watcher.store import MessageRef, Store
+from links_watcher.import_export import import_archive_dir, import_export, main
+from links_watcher.store import MessageRef, Store
 
 CHAT_ID = -1001234567890
 
@@ -71,6 +71,19 @@ def test_archive_dir_imports_each_file_once(tmp_path):
     assert import_archive_dir(store, tmp_path / "archive") == 1
     assert import_archive_dir(store, tmp_path / "archive") == 0
     assert store.stats(CHAT_ID) == (4, 1)
+
+
+def test_archive_dir_force_rebuilds_lost_posts(tmp_path):
+    folder = tmp_path / "archive" / "ChatExport_2026-11-02"
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text(json.dumps(EXPORT), encoding="utf-8")
+    store = Store(str(tmp_path / "db.sqlite"))
+    assert import_archive_dir(store, tmp_path / "archive") == 1
+    store.purge_message(CHAT_ID, 2)  # e.g. a lost database row
+    assert import_archive_dir(store, tmp_path / "archive") == 0  # file already imported: skipped
+    assert store.link_candidates(CHAT_ID, "example.com/post", 99) == []
+    assert import_archive_dir(store, tmp_path / "archive", force=True) == 1
+    assert store.link_candidates(CHAT_ID, "example.com/post", 99) == [MessageRef(2, 1)]
 
 
 def test_missing_archive_dir_is_fine(tmp_path):

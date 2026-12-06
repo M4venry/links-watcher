@@ -115,6 +115,19 @@ def normalize_url(raw: str) -> str | None:
     return key
 
 
+def clickable_url(raw: str) -> str:
+    """Make a stored raw URL a real, tappable link in a Telegram reply.
+
+    URL entities (and export "link" entities) often hold a bare domain such as
+    ``example.com/a``. Telegram doesn't turn that into a link in a bot's own
+    message, so give it an ``https://`` while leaving full URLs untouched.
+    """
+    s = (raw or "").strip()
+    if not s or _SCHEME_RE.match(s):
+        return s
+    return "https:" + s if s.startswith("//") else "https://" + s
+
+
 def normalize_hashtag(raw: str) -> str | None:
     """'#Foo@somebot' -> '#foo'. Hashtags are compared case-insensitively."""
     tag = (raw or "").strip().split("@", 1)[0]

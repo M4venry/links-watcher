@@ -1,6 +1,6 @@
 import pytest
 
-from link_watcher.normalize import normalize_hashtag, normalize_url
+from links_watcher.normalize import clickable_url, normalize_hashtag, normalize_url
 
 SAME_AS_ROOT = [
     "http://example.com",
@@ -100,6 +100,21 @@ def test_bare_host_with_port():
 
 def test_unicode_host():
     assert normalize_url("https://bücher.de/x") == normalize_url("https://xn--bcher-kva.de/x/")
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("a.com/x", "https://a.com/x"),
+        ("  www.a.com/x?ref=1  ", "https://www.a.com/x?ref=1"),
+        ("//a.com/x", "https://a.com/x"),
+        ("https://a.com/x", "https://a.com/x"),
+        ("http://a.com/x", "http://a.com/x"),
+        ("", ""),
+    ],
+)
+def test_clickable_url(raw, expected):
+    assert clickable_url(raw) == expected
 
 
 def test_hashtags():

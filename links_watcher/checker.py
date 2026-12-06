@@ -9,12 +9,12 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass, field
-from typing import Iterable, Protocol
+from typing import Iterable, Literal, Protocol
 
-from .normalize import normalize_hashtag, normalize_url
+from .normalize import clickable_url, normalize_hashtag, normalize_url
 from .store import GENERAL_TOPIC_ID, MessageRef, Store, Warning
 
-log = logging.getLogger("link_watcher")
+log = logging.getLogger("links_watcher")
 
 REPEATED_TEXT = "Repeated link found!"
 NEW_HASHTAG_TEXT = "A new hashtag is created!"
@@ -24,7 +24,11 @@ NO_GENERAL_REPEATS_TEXT = "No repeated links found in General."
 GENERAL_SCAN_HEADER = "Repeated links in General"
 NO_TOPICS_TEXT = "This group has no topics, so it has no General chat. Use /scan_links instead."
 NO_HASHTAGS_TEXT = "No hashtags found."
+NO_HASHTAG_LINKS_TEXT = "No links found under any hashtag."
 HASHTAGS_HEADER = "Hashtags"
+HASHTAG_LINKS_HEADER = "Hashtag links"
+# What a hashtag listing shows: just the post count, links to the posts, or the web links in them.
+HashtagMode = Literal["counts", "posts", "urls"]
 # Shown instead when a stale warning can't be deleted (bots can't delete messages older than 48h).
 RETRACTED_TEXT = {"link": "No longer a repeated link.", "hashtag": "No longer a new hashtag."}
 MAX_REPLY_LEN = 4000  # Telegram allows 4096 (UTF-16 units); leave headroom
@@ -213,28 +217,59 @@ async def list_hashtags(
     username: str | None,
     *,
     forum: bool = False,
-    links: bool = True,
+    mode: HashtagMode = "posts",
 ) -> list[str]:
-    """Every hashtag in the chat with its post count, as reply texts. With ``links``, each tag is
-    followed by a link to every message using it.
+    """Every hashtag in the chat, as reply texts, in one of three ``mode`` s:
 
-    In a forum, the General topic is left out. Every message is confirmed to still exist first;
-    deleted ones are forgotten, as in ``handle``.
+    * ``"counts"``: each tag and how many posts use it (no Telegram calls, so it answers at once).
+    * ``"posts"``: each tag and a link to each post using it (t.me channel links).
+    * ``"urls"``: each tag and the actual web links that were posted under it. Each distinct link
+      is listed once per tag; tags whose posts hold no links are left out.
+
+    In a forum, the General topic is left out. ``"posts"`` and ``"urls"`` confirm every hashtag post
+    still exists first and forget deleted ones, as in ``handle``. ``"counts"`` uses the stored counts
+    as they are, and may still count a deleted post that nothing has run into yet.
     """
-    checker = Checker(store, responder, chat_id, username)
-    groups: list[tuple[str, list[MessageRef]]] = []
-    for tag, refs in store.all_hashtags(chat_id, topics_only=forum):
-        alive = [ref for ref in refs if await checker.alive(ref.message_id)]
-        if alive:
-            groups.append((tag, alive))
+    groups = store.all_hashtags(chat_id, topics_only=forum)
+    if mode != "counts":
+        checker = Checker(store, responder, chat_id, username)
+        groups = [(tag, [ref for ref in refs if await checker.alive(ref.message_id)]) for tag, refs in groups]
+        groups = [(tag, refs) for tag, refs in groups if refs]
+
+    if mode == "urls":
+        blocks = _hashtag_url_blocks(store, chat_id, groups, topics_only=forum)
+        if not blocks:
+            return [NO_HASHTAG_LINKS_TEXT]
+        return _chunked(f"{HASHTAG_LINKS_HEADER}: {len(blocks)}", blocks)
 
     if not groups:
         return [NO_HASHTAGS_TEXT]
     header = f"{HASHTAGS_HEADER}: {len(groups)}"
-    if not links:
+    if mode == "counts":
         return _chunked(header, [f"{tag} ({len(refs)})" for tag, refs in groups], sep="\n")
     blocks = [_block(f"{tag} ({len(refs)})", chat_id, username, refs) for tag, refs in groups]
     return _chunked(header, blocks)
+
+
+def _hashtag_url_blocks(
+    store: Store, chat_id: int, groups: list[tuple[str, list[MessageRef]]], *, topics_only: bool
+) -> list[str]:
+    """One block per hashtag: the distinct web links in its posts, oldest post first.
+
+    ``by_tag`` is read after the existence checks, so deleted posts are already gone from the db;
+    ``alive`` also keeps out anything that wasn't among the posts we just confirmed.
+    """
+    alive = {ref.message_id for _, refs in groups for ref in refs}
+    by_tag = store.hashtag_urls(chat_id, topics_only=topics_only)
+    blocks = []
+    for tag, _refs in groups:
+        urls: dict[str, str] = {}  # canonical key -> first raw url, so a repost is listed once
+        for message_id, key, raw in by_tag.get(tag, ()):
+            if message_id in alive:
+                urls.setdefault(key, raw)
+        if urls:
+            blocks.append(f"{tag} ({len(urls)})\n" + "\n".join(clickable_url(raw) for raw in urls.values()))
+    return blocks
 
 
 def _block(title: str, chat_id: int, username: str | None, refs: list[MessageRef]) -> str:
@@ -253,6 +288,31 @@ def _chunked(header: str, blocks: list[str], sep: str = "\n\n") -> list[str]:
         else:
             chunks[-1] += glue + block
     return chunks
+
+
+async def sweep_all(
+    store: Store,
+    responder: Responder,
+    chat_id: int,
+    username: str | None,
+    *,
+    pause: float = 0.0,
+    lock: asyncio.Lock | None = None,
+) -> tuple[int, int]:
+    """Confirm every stored post in a chat still exists; forget the deleted ones.
+
+    Returns (checked, forgotten). Unlike ``recheck`` this looks at *all* posts, not just warned ones,
+    which is what a rebuilt database needs. The lock is taken one message at a time so new messages
+    aren't blocked while the (slow) Telegram calls happen; ``pause`` spaces those calls out.
+    """
+    checker = Checker(store, responder, chat_id, username)
+    guard = lock or contextlib.nullcontext()
+    for message_id in store.all_message_ids(chat_id):
+        if pause:
+            await asyncio.sleep(pause)
+        async with guard:
+            await checker.alive(message_id)
+    return len(checker.cache), sum(1 for alive in checker.cache.values() if not alive)
 
 
 async def recheck(

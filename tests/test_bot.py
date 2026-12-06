@@ -1,14 +1,16 @@
 import asyncio
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from telegram import Chat, Message, MessageEntity, User
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter
 
 from telegram.ext import CommandHandler
 
-from link_watcher.bot import (
+from links_watcher.bot import (
     COMMANDS,
+    FULL_SCAN_PAUSE,
     HELP_TEXT,
     SCAN_FAILED_TEXT,
     SCANNING_TEXT,
@@ -19,11 +21,12 @@ from link_watcher.bot import (
     run_scan,
     to_incoming,
 )
-from link_watcher.checker import (
+from links_watcher.checker import (
     MAX_REPLY_LEN,
     NEW_HASHTAG_TEXT,
     NO_GENERAL_REPEATS_TEXT,
     NO_HASHTAGS_TEXT,
+    NO_HASHTAG_LINKS_TEXT,
     NO_TOPICS_TEXT,
     NO_REPEATS_TEXT,
     REPEATED_TEXT,
@@ -34,8 +37,9 @@ from link_watcher.checker import (
     message_link,
     recheck,
     scan_repeats,
+    sweep_all,
 )
-from link_watcher.store import MessageRef, Store, Warning
+from links_watcher.store import MessageRef, Store, Warning
 
 CHAT_ID = -1001234567890
 LINK = "https://t.me/c/1234567890"
@@ -582,8 +586,8 @@ def test_scan_splits_long_output(send, scan):
 
 @pytest.fixture
 def tags(store, tg):
-    return lambda forum=True, links=True: asyncio.run(
-        list_hashtags(store, tg.responder(0), CHAT_ID, None, forum=forum, links=links)
+    return lambda forum=True, mode="posts": asyncio.run(
+        list_hashtags(store, tg.responder(0), CHAT_ID, None, forum=forum, mode=mode)
     )
 
 
@@ -607,13 +611,13 @@ def test_hashtags_without_links(send, tags):
     send(10, [("hashtag", "#Books")], thread_id=5, forum=True)
     send(11, [("hashtag", "#art"), " ", ("hashtag", "#books")], thread_id=7, forum=True)
     send(12, [("hashtag", "#chat")], forum=True)  # General: left out
-    assert tags(links=False) == ["Hashtags: 2\n\n#art (1)\n#books (2)"]
+    assert tags(mode="counts") == ["Hashtags: 2\n\n#art (1)\n#books (2)"]
 
 
 def test_hashtags_without_links_splits_long_output(send, tags):
     for i in range(400):
         send(1000 + i, [("hashtag", f"#a_rather_long_tag_name_{i:03}")], thread_id=5, forum=True)
-    chunks = tags(links=False)
+    chunks = tags(mode="counts")
     assert len(chunks) > 1
     assert all(len(c) <= MAX_REPLY_LEN for c in chunks)
     assert sum(c.count(" (1)") for c in chunks) == 400
@@ -634,6 +638,16 @@ def test_hashtags_skips_and_forgets_deleted_posts(send, tags, tg, store):
     assert store.message_hashtags(CHAT_ID, 11) == []
 
 
+def test_hashtags_without_links_makes_no_existence_checks(send, tags, tg, store):
+    send(10, [("hashtag", "#a")], thread_id=5, forum=True)
+    send(11, [("hashtag", "#a")], thread_id=5, forum=True)
+    tg.deleted.add(11)
+    tg.checks.clear()
+    assert tags(mode="counts") == ["Hashtags: 1\n\n#a (2)"]  # stored counts, as they are
+    assert tg.checks == []
+    assert store.message_hashtags(CHAT_ID, 11) == ["#a"]
+
+
 def test_hashtags_splits_long_output(send, tags):
     for i in range(300):
         send(1000 + i, [("hashtag", f"#tag_number_{i:03}")], thread_id=5, forum=True)
@@ -641,6 +655,130 @@ def test_hashtags_splits_long_output(send, tags):
     assert len(chunks) > 1
     assert all(len(c) <= MAX_REPLY_LEN for c in chunks)
     assert sum(c.count(" (1)\n") for c in chunks) == 300
+
+
+# --- /hashtag_links (the web links under each tag) -----------------------
+
+
+def test_hashtag_links_lists_the_urls_in_the_posts(send, tags):
+    send(10, [("hashtag", "#software"), " ", ("url", "code.visualstudio.com")], thread_id=5, forum=True)
+    send(11, [("hashtag", "#tools"), " ", ("text_link", "a tool", "https://example.com/tool"),
+              " ", ("url", "a.com/x")], thread_id=7, forum=True)
+    send(12, [("hashtag", "#software"), " ", ("url", "https://github.com/neovim/neovim")],
+         thread_id=7, forum=True)
+    assert tags(mode="urls") == [
+        "Hashtag links: 2\n\n"
+        "#software (2)\nhttps://code.visualstudio.com\nhttps://github.com/neovim/neovim\n\n"
+        "#tools (2)\nhttps://example.com/tool\nhttps://a.com/x"
+    ]
+
+
+def test_hashtag_links_does_not_list_post_links(send, tags):
+    send(10, [("hashtag", "#software"), " ", ("url", "a.com")], thread_id=5, forum=True)
+    assert tags(mode="urls") == ["Hashtag links: 1\n\n#software (1)\nhttps://a.com"]
+    assert tags(mode="posts") == [f"Hashtags: 1\n\n#software (1)\n{LINK}/5/10"]
+
+
+def test_hashtag_links_dedupes_a_link_repeated_under_one_tag(send, tags):
+    send(10, [("hashtag", "#a"), " ", ("url", "a.com/x")], thread_id=5, forum=True)
+    send(11, [("hashtag", "#a"), " ", ("url", "www.a.com/x?ref=1")], thread_id=7, forum=True)
+    assert tags(mode="urls") == ["Hashtag links: 1\n\n#a (1)\nhttps://a.com/x"]
+
+
+def test_hashtag_links_shared_by_several_tags_in_one_post(send, tags):
+    send(10, [("hashtag", "#a"), " ", ("hashtag", "#b"), " ", ("url", "a.com")], thread_id=5, forum=True)
+    assert tags(mode="urls") == [
+        "Hashtag links: 2\n\n#a (1)\nhttps://a.com\n\n#b (1)\nhttps://a.com"
+    ]
+
+
+def test_hashtag_links_skips_tags_without_urls(send, tags):
+    send(10, [("hashtag", "#chat")], thread_id=5, forum=True)
+    assert tags(mode="urls") == [NO_HASHTAG_LINKS_TEXT]
+    send(11, [("hashtag", "#software"), " ", ("url", "a.com")], thread_id=5, forum=True)
+    assert tags(mode="urls") == ["Hashtag links: 1\n\n#software (1)\nhttps://a.com"]
+
+
+def test_hashtag_links_leaves_out_general(send, tags):
+    send(10, [("hashtag", "#software"), " ", ("url", "a.com")], forum=True)  # General
+    send(11, [("hashtag", "#tools"), " ", ("url", "b.com")], thread_id=5, forum=True)
+    assert tags(mode="urls") == ["Hashtag links: 1\n\n#tools (1)\nhttps://b.com"]
+    assert tags(forum=False, mode="urls") == [
+        "Hashtag links: 2\n\n#software (1)\nhttps://a.com\n\n#tools (1)\nhttps://b.com"
+    ]
+
+
+def test_hashtag_links_skips_and_forgets_deleted_posts(send, tags, tg, store):
+    send(10, [("hashtag", "#a"), " ", ("url", "a.com")], thread_id=5, forum=True)
+    send(11, [("hashtag", "#a"), " ", ("url", "b.com")], thread_id=5, forum=True)
+    tg.deleted.add(11)
+    assert tags(mode="urls") == ["Hashtag links: 1\n\n#a (1)\nhttps://a.com"]
+    assert store.message_links(CHAT_ID, 11) == []
+
+
+def test_hashtag_links_splits_long_output(send, tags):
+    for i in range(300):
+        send(1000 + i, [("hashtag", f"#tag_number_{i:03}"), " ", ("url", f"site{i}.com/a")],
+             thread_id=5, forum=True)
+    chunks = tags(mode="urls")
+    assert len(chunks) > 1
+    assert all(len(c) <= MAX_REPLY_LEN for c in chunks)
+    assert sum(c.count("https://site") for c in chunks) == 300
+
+
+# --- /scan_everything ----------------------------------------------------
+
+
+def test_sweep_all_checks_every_stored_post_and_forgets_deleted(send, tg, store):
+    send(10, [("url", "a.com")])
+    send(11, [("hashtag", "#x")])
+    send(12, [("url", "b.com")])
+    tg.deleted.add(11)
+    tg.checks.clear()
+    assert asyncio.run(sweep_all(store, tg.responder(0), CHAT_ID, None)) == (3, 1)
+    assert tg.checks == [10, 11, 12]  # oldest first, every stored post
+    assert store.all_message_ids(CHAT_ID) == [10, 12]
+
+
+def test_sweep_all_on_empty_store(store, tg):
+    assert asyncio.run(sweep_all(store, tg.responder(0), CHAT_ID, None)) == (0, 0)
+    assert tg.checks == []
+
+
+def test_scan_everything_reimports_then_sweeps(store, monkeypatch, tmp_path):
+    from links_watcher import bot as bot_module
+
+    calls = []
+
+    def fake_import(store, directory, force=False):
+        calls.append(("import", str(directory), force))
+        return 2
+
+    async def fake_sweep(store, responder, chat_id, username, *, pause=0.0, lock=None):
+        calls.append(("sweep", chat_id, pause, lock is not None))
+        return 94, 1
+
+    async def fake_run_scan(responder, chat_id, scan):
+        calls.append(("reply", await scan()))
+
+    monkeypatch.setattr(bot_module, "import_archive_dir", fake_import)
+    monkeypatch.setattr(bot_module, "sweep_all", fake_sweep)
+    monkeypatch.setattr(bot_module, "run_scan", fake_run_scan)
+    context = SimpleNamespace(
+        bot=None,
+        bot_data={
+            "store": store, "allowed_chats": set(), "seen_chats": set(),
+            "lock": asyncio.Lock(), "archive_dir": str(tmp_path),
+        },
+    )
+    update = SimpleNamespace(effective_message=make_message(1, []))
+    asyncio.run(bot_module.on_scan_everything(update, context))
+    assert calls[0] == ("import", str(tmp_path), True)  # force: re-read exports already imported
+    assert calls[1] == ("sweep", CHAT_ID, FULL_SCAN_PAUSE, True)
+    assert calls[2][0] == "reply"
+    assert "Exports re-read: 2" in calls[2][1][0]
+    assert "Posts checked: 94" in calls[2][1][0]
+    assert "deleted posts forgotten: 1" in calls[2][1][0]
 
 
 def test_run_scan_posts_scanning_then_edits_it_into_the_result(tg):
@@ -682,11 +820,64 @@ def test_help_lists_every_registered_command(store):
         assert f"/{name} - {description}" in HELP_TEXT
 
 
+def test_both_hashtag_link_commands_are_registered(store):
+    app = build_app("1:x", store, set())
+    handlers = {c: h.callback for h in app.handlers[0] if isinstance(h, CommandHandler) for c in h.commands}
+    assert {"hashtag_links", "hashtag_channel_links"} <= handlers.keys()
+    assert handlers["hashtag_links"] is not handlers["hashtag_channel_links"]
+
+
+def test_hashtag_commands_use_their_own_listing_mode(store, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    modes = []
+
+    async def fake_list_hashtags(store, responder, chat_id, username, *, forum=False, mode="posts"):
+        modes.append(mode)
+        return ["result"]
+
+    async def fake_run_scan(responder, chat_id, scan):
+        await scan()
+
+    monkeypatch.setattr(bot_module, "list_hashtags", fake_list_hashtags)
+    monkeypatch.setattr(bot_module, "run_scan", fake_run_scan)
+
+    class FakeMessage:
+        chat = make_message(1, []).chat
+
+        async def reply_text(self, text, **kwargs):
+            return SimpleNamespace(message_id=1)
+
+    context = SimpleNamespace(
+        bot=None,
+        bot_data={"store": store, "allowed_chats": set(), "seen_chats": set(), "lock": asyncio.Lock()},
+    )
+    update = SimpleNamespace(effective_message=FakeMessage())
+    asyncio.run(bot_module.on_hashtags(update, context))
+    asyncio.run(bot_module.on_hashtag_links(update, context))
+    asyncio.run(bot_module.on_hashtag_channel_links(update, context))
+    assert modes == ["counts", "urls", "posts"]
 
 
 def test_message_link_formats():
     assert message_link(CHAT_ID, "mygroup", MessageRef(5, 2)) == "https://t.me/mygroup/2/5"
     assert message_link(CHAT_ID, None, MessageRef(5)) == f"{LINK}/5"
+
+
+def test_store_is_empty_only_on_a_fresh_database(store):
+    assert store.is_empty()
+    store.save_message(CHAT_ID, 1, None, {"a.com": "a.com"}, [], 0)
+    assert not store.is_empty()
+
+
+def test_store_all_message_ids_and_chat_ids(store):
+    assert store.chat_ids() == []
+    store.save_message(CHAT_ID, 10, None, {"a.com": "a.com"}, [], 0)
+    store.save_message(CHAT_ID, 11, None, {}, ["#a"], 0)
+    store.save_message(CHAT_ID, 12, None, {"a.com": "a.com"}, ["#a"], 0)
+    store.save_message(-100999, 1, None, {}, ["#b"], 0)
+    assert store.all_message_ids(CHAT_ID) == [10, 11, 12]
+    assert store.chat_ids() == [CHAT_ID, -100999]
 
 
 def test_store_persists(tmp_path):
@@ -712,6 +903,42 @@ def test_store_persists(tmp_path):
 )
 def test_is_missing(text, missing):
     assert _is_missing(BadRequest(text)) is missing
+
+
+def test_responder_treats_empty_reaction_as_existing():
+    class FakeBot:
+        async def set_message_reaction(self, chat_id, message_id, reaction):
+            raise BadRequest("Reaction_empty")
+
+    msg = make_message(1, ["x"])
+    assert asyncio.run(TelegramResponder(FakeBot(), msg).message_exists(CHAT_ID, 5)) is True
+
+
+def test_responder_waits_out_flood_control(monkeypatch):
+    from links_watcher import bot as bot_module
+
+    waits = []
+
+    async def no_sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(bot_module.asyncio, "sleep", no_sleep)
+
+    class FakeBot:
+        def __init__(self):
+            self.calls = 0
+
+        async def set_message_reaction(self, chat_id, message_id, reaction):
+            self.calls += 1
+            if self.calls == 1:
+                raise RetryAfter(40)
+            return True
+
+    bot = FakeBot()
+    msg = make_message(1, ["x"])
+    assert asyncio.run(TelegramResponder(bot, msg).message_exists(CHAT_ID, 5)) is True
+    assert bot.calls == 2
+    assert waits == [41]
 
 
 def test_responder_existence_check():

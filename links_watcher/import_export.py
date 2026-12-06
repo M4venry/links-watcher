@@ -7,8 +7,8 @@ resulting folder into ./archive/. The bot imports every new
 archive/**/result.json on startup (each file only once).
 
 Manual use:
-    link-watcher-import archive/            # a folder of exports
-    link-watcher-import path/to/result.json # a single export
+    links-watcher-import archive/            # a folder of exports
+    links-watcher-import path/to/result.json # a single export
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from pathlib import Path
 from .checker import normalize_all
 from .store import Store
 
-log = logging.getLogger("link_watcher")
+log = logging.getLogger("links_watcher")
 
 
 def chat_id_from_export(data: dict) -> int:
@@ -116,7 +116,12 @@ def import_file(store: Store, path: Path, chat_id: int | None = None, force: boo
     return True
 
 
-def import_archive_dir(store: Store, directory: str | Path) -> int:
+def import_archive_dir(store: Store, directory: str | Path, force: bool = False) -> int:
+    """Import every export under ``directory``. With ``force``, re-read files already imported too.
+
+    Returns how many files were read. Re-reading is safe: messages the bot already knows (seen live,
+    or from an earlier export) are never overwritten, so this only fills in what's missing.
+    """
     directory = Path(directory)
     if not directory.is_dir():
         log.info("No archive folder at %s, skipping history import", directory)
@@ -124,7 +129,7 @@ def import_archive_dir(store: Store, directory: str | Path) -> int:
     imported = 0
     for path in sorted(directory.rglob("result.json")):
         try:
-            imported += import_file(store, path)
+            imported += import_file(store, path, None, force)
         except (OSError, ValueError, KeyError) as err:
             log.error("Could not import %s: %s", path, err)
     return imported
@@ -134,7 +139,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("path", help="a result.json, or a folder searched for result.json files")
-    parser.add_argument("--db", default=os.environ.get("DB_PATH", "data/link_watcher.db"))
+    parser.add_argument("--db", default=os.environ.get("DB_PATH", "data/links_watcher.db"))
     parser.add_argument("--chat-id", type=int, help="override chat id (e.g. -1001234567890)")
     parser.add_argument("--force", action="store_true", help="re-import files already imported")
     args = parser.parse_args(argv)
@@ -142,11 +147,11 @@ def main(argv: list[str] | None = None) -> None:
     store = Store(args.db)
     path = Path(args.path)
     if path.is_dir():
-        if args.chat_id or args.force:
+        if args.chat_id:
             for p in sorted(path.rglob("result.json")):
                 import_file(store, p, args.chat_id, args.force)
         else:
-            import_archive_dir(store, path)
+            import_archive_dir(store, path, force=args.force)
     else:
         if not import_file(store, path, args.chat_id, args.force):
             print(f"{path} was already imported (use --force to redo)")
