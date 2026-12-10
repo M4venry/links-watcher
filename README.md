@@ -340,6 +340,8 @@ links-watcher edit MESSAGE --text-file PATH [--dry-run] [--allow-duplicate] [--a
 links-watcher edit --batch PATH [--dry-run]
 links-watcher show MESSAGE [MESSAGE ...]
 links-watcher delete MESSAGE [MESSAGE ...]
+links-watcher move MESSAGE [MESSAGE ...] --tier {1,2,3} [--dry-run] [--allow-duplicate] [--allow-design-reference] [--allow-archived]
+links-watcher move MESSAGE [MESSAGE ...] --topic ID
 links-watcher archive MESSAGE [MESSAGE ...] [--reason TEXT]
 links-watcher unarchive LINK [LINK ...]
 links-watcher check MESSAGE [MESSAGE ...]
@@ -371,6 +373,38 @@ links-watcher find --tags
   be deleted*), even with the Delete messages right. Those stay in the database, their links
   are listed on stderr for someone to delete by hand, and the exit code is 8. Afterwards run
   `check` on them.
+- **`move`** takes posts to another topic (`--tier N`, or `--topic ID`, as for `post`). Telegram
+  cannot move a message between topics, so a move is a copy and a removal, in this order:
+  1. The post's kept text is sent to the target topic as a new message, formatted as `post`
+     formats it, and recorded.
+  2. Only once that copy is sent and recorded, the original is deleted.
+  3. If Telegram refuses the deletion (a bot cannot delete a message older than 48 hours, but
+     it can edit its own at any age), the original is edited into a one-line note, `Moved to
+     tier 2: <link to the new message>`, with no hashtags and none of the post's links.
+
+  Either way the original is forgotten in the database as `delete` forgets a post, so it is no
+  duplicate and counts under no hashtag. stdout holds one line per post: `moved`, the old link,
+  the new link, and `deleted` or `note`.
+
+  - **Refused, with nothing changed:** a post with no kept text (one written by hand, or sent
+    before texts were kept), and a post that is already in the target topic. With several posts,
+    nothing is moved if one of them is refused.
+  - **The checks of `post` apply** to the target topic: a link another post holds (exit code
+    3), a `#`-marked link for a tier topic (6), an archived link (7), with the same `--allow-...`
+    flags. The post being moved is not a duplicate of itself.
+  - **Running it again is safe.** Each step is written down (table `moves`) before the next one
+    starts, and the record is kept. The same command, run again after a dropped connection or
+    any other failure, never sends a second copy: it finishes the removal, and for a move that is
+    complete it prints the same result line again. When the copy is out but the original is
+    still there, stdout says `copied`, both links, and `original-remains`.
+  - **One case needs a person.** If the connection fails while the copy itself is being sent,
+    nobody can know whether it arrived (exit code 5). Run again, the command sends nothing and
+    asks: look at the topic, then run it with `--copy-at <link of the copy>` if the copy is
+    there, or with `--resend` if it is not.
+  - If Telegram refuses both the deletion and the note, the copy stays, the original is left
+    as it is and still known, and the exit code is 8: delete it by hand and run the command again.
+  - A reply the bot gave to a later post that repeated one of the moved post's links is removed:
+    the moved post is now the newer of the two.
 - **`archive`** does what [`/archive`](#archiving-links-archive) does: the post's links are
   recorded as archived (with `--reason`), the post leaves the live data, then it is deleted.
   stdout says `archived`, or `archived-not-deleted` when Telegram refuses the deletion: the
@@ -400,16 +434,16 @@ stderr, prefixed with the command's name. The token never appears in either.
 | 0 | Done. For `find` and `check`: whatever was found. |
 | 1 | Not done: Telegram refused, a post is not known, or the configuration is wrong. |
 | 2 | Bad command line. |
-| 3, 6, 7 | `edit` not made: the new text adds a link that is already posted (3), `#`-marked in a tier topic (6), or archived (7). |
-| 4 | Done at Telegram, but storing it failed. For `edit`: run the same edit again. |
+| 3, 6, 7 | `edit` or `move` not made: a link that is already posted (3), `#`-marked in a tier topic (6), or archived (7). For `edit` only the links the new text adds count. |
+| 4 | Done at Telegram, but storing it failed. For `edit` and `move`: run the same command again. |
 | 5 | Unknown: the connection failed mid-request. stdout shows what was done before it. |
-| 8 | Telegram refused to delete at least one post: delete it by hand, then `check` it. |
+| 8 | Telegram refused to delete at least one post: delete it by hand, then `check` it (after `move`: run the same `move` again). |
 
 **Beside the running bot.** The bot and these commands share one SQLite file. It is in WAL
 mode, every change is one short transaction, and a writer waits (up to 30 seconds) for the
-other's transaction instead of failing, so they can run at the same time. The table of kept
-texts is added to an existing database the first time a new version opens it; nothing else in
-it changes.
+other's transaction instead of failing, so they can run at the same time. The tables of kept
+texts (`posts`) and of moves (`moves`) are added to an existing database the first time a new
+version opens it; nothing else in it changes.
 
 ## Old messages (`archive/`)
 
