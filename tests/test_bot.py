@@ -19,10 +19,14 @@ from links_watcher.bot import (
     _is_missing,
     build_app,
     extract,
+    parse_ids,
+    tier_topic_ids,
     run_scan,
     to_incoming,
 )
 from links_watcher.checker import (
+    MARK_ADVICE,
+    MARK_TEXT,
     MAX_REPLY_LEN,
     NEW_HASHTAG_TEXT,
     NO_GENERAL_REPEATS_TEXT,
@@ -139,9 +143,9 @@ def tg():
 def send(store, tg):
     """send(message_id, parts, ...) -> list of warning texts now attached to that message."""
 
-    def _send(message_id, parts, **kw):
+    def _send(message_id, parts, *, tier_topics=(), **kw):
         incoming = to_incoming(make_message(message_id, parts, **kw))
-        asyncio.run(handle(store, tg.responder(message_id), incoming))
+        asyncio.run(handle(store, tg.responder(message_id), incoming, tier_topics=tier_topics))
         return tg.warnings_for(message_id)
 
     return _send
@@ -250,9 +254,47 @@ def test_imported_messages_without_topic_count_as_general(send, store):
     assert send(12, [("hashtag", "#books"), " ", ("hashtag", "#art")], thread_id=5, forum=True) == [NEW_HASHTAG_TEXT]
 
 
-def test_general_still_warns_about_repeated_links(send):
+def test_general_is_never_warned_about_links(send, store, tg):
     send(10, [("url", "a.com")], thread_id=5, forum=True)
-    assert send(11, [("url", "a.com"), " ", ("hashtag", "#x")], forum=True) == [f"{REPEATED_TEXT}\n{LINK}/5/10"]
+    assert send(11, [("url", "a.com"), " ", ("hashtag", "#x")], forum=True) == []
+    assert tg.checks == []  # nothing is even compared
+    assert store.message_links(CHAT_ID, 11) == ["a.com"]  # still kept, for /general_repeated_links
+
+
+def test_general_post_never_counts_as_an_earlier_copy(send):
+    send(10, [("url", "a.com")], forum=True)  # General
+    assert send(11, [("url", "a.com")], thread_id=5, forum=True) == []
+    assert send(12, [("url", "a.com")], thread_id=7, forum=True) == [f"{REPEATED_TEXT}\n{LINK}/5/11"]
+
+
+def test_group_without_topics_has_no_general_to_leave_out(send):
+    send(10, [("url", "a.com")])
+    assert send(11, [("url", "a.com")]) == [f"{REPEATED_TEXT}\n{LINK}/10"]
+
+
+def test_old_general_link_warning_removed_on_edit(send, store, tg):
+    send(10, [("url", "a.com")], thread_id=5, forum=True)
+    send(11, [("url", "a.com")], forum=True)
+    tg.next_id += 1
+    old = f"{REPEATED_TEXT}\n{LINK}/5/10"
+    tg.posted[tg.next_id] = (11, old)  # posted before General was left out
+    store.set_warning(CHAT_ID, 11, "link", Warning(tg.next_id, old))
+    assert send(11, [("url", "a.com"), " edited"], forum=True) == []
+
+
+def test_recheck_drops_what_general_no_longer_justifies(send, store, tg):
+    # Warnings from before General was left out: one on a General post, one pointing at a General post.
+    send(10, [("url", "a.com")], forum=True)
+    send(11, [("url", "a.com")], thread_id=5, forum=True)
+    send(12, [("url", "b.com")], thread_id=5, forum=True)
+    send(13, [("url", "b.com")], forum=True)
+    for source, text in ((11, f"{REPEATED_TEXT}\n{LINK}/10"), (13, f"{REPEATED_TEXT}\n{LINK}/5/12")):
+        tg.next_id += 1
+        tg.posted[tg.next_id] = (source, text)
+        store.set_warning(CHAT_ID, source, "link", Warning(tg.next_id, text))
+    asyncio.run(recheck(store, tg.responder(0), CHAT_ID, None, 0, forum=True))
+    assert tg.warnings_for(11) == [] and tg.warnings_for(13) == []
+    assert store.get_warnings(CHAT_ID, 11) == {} and store.get_warnings(CHAT_ID, 13) == {}
 
 
 def test_old_general_hashtag_warning_removed_on_edit(send, store, tg):
@@ -261,6 +303,467 @@ def test_old_general_hashtag_warning_removed_on_edit(send, store, tg):
     tg.posted[tg.next_id] = (10, NEW_HASHTAG_TEXT)  # posted before General was left out
     store.set_warning(CHAT_ID, 10, "hashtag", Warning(tg.next_id, NEW_HASHTAG_TEXT))
     assert send(10, [("hashtag", "#x"), " edited"], forum=True) == []
+
+
+# --- ignored topics ------------------------------------------------------
+
+IGNORED = 9
+
+
+@pytest.fixture
+def ignoring(store):
+    """The store with topic 9 on the ignore list (IGNORED_TOPIC_IDS)."""
+    store.ignored_topics = frozenset({IGNORED})
+    return store
+
+
+def test_message_in_ignored_topic_gets_no_replies(send, ignoring, tg):
+    send(10, [("url", "a.com"), " ", ("hashtag", "#x")], thread_id=3, forum=True)
+    assert send(11, [("url", "a.com"), " ", ("hashtag", "#fresh")], thread_id=IGNORED, forum=True) == []
+    assert tg.checks == []
+
+
+def test_ignored_topic_post_is_not_an_earlier_copy_and_leaves_its_hashtag_new(send, ignoring):
+    send(10, [("url", "a.com"), " ", ("hashtag", "#x")], thread_id=IGNORED, forum=True)
+    assert send(11, [("url", "a.com"), " ", ("hashtag", "#x")], thread_id=3, forum=True) == [NEW_HASHTAG_TEXT]
+    assert send(12, [("url", "a.com")], thread_id=7, forum=True) == [f"{REPEATED_TEXT}\n{LINK}/3/11"]
+
+
+def test_rows_stored_before_the_topic_was_ignored_are_skipped_too(send, store):
+    send(10, [("url", "a.com"), " ", ("hashtag", "#x")], thread_id=IGNORED, forum=True)
+    send(11, [("url", "b.com")], thread_id=IGNORED, forum=True)
+    store.ignored_topics = frozenset({IGNORED})  # the owner adds the topic to IGNORED_TOPIC_IDS
+    assert send(12, [("url", "a.com"), " ", ("hashtag", "#x")], thread_id=3, forum=True) == [NEW_HASHTAG_TEXT]
+    assert store.all_message_ids(CHAT_ID) == [12]
+    assert store.stats(CHAT_ID) == (1, 1)
+
+
+def test_ignored_topic_is_left_out_of_every_listing(send, ignoring, tg):
+    send(10, [("url", "a.com"), " ", ("hashtag", "#seen")], thread_id=3, forum=True)
+    send(11, [("url", "a.com"), " ", ("hashtag", "#seen")], thread_id=7, forum=True)
+    send(12, [("url", "a.com"), " ", ("hashtag", "#seen"), " ", ("hashtag", "#hidden")], thread_id=IGNORED, forum=True)
+    send(13, [("url", "b.com"), " ", ("hashtag", "#hidden")], thread_id=IGNORED, forum=True)
+    send(14, [("url", "b.com")], thread_id=IGNORED, forum=True)
+    tg.checks.clear()
+
+    def listing(mode):
+        return asyncio.run(list_hashtags(ignoring, tg.responder(0), CHAT_ID, None, forum=True, mode=mode))
+
+    scan = asyncio.run(scan_repeats(ignoring, tg.responder(0), CHAT_ID, None, forum=True))
+    assert scan == [f"Repeated links: 1\n\na.com (2×)\n{LINK}/3/10\n{LINK}/7/11"]
+    assert listing("counts") == ["Hashtags: 1\n\n#seen (2)"]
+    assert listing("posts") == [f"Hashtags: 1\n\n#seen (2)\n{LINK}/3/10\n{LINK}/7/11"]
+    assert listing("urls") == ["Hashtag links: 1\n\n#seen (1)\nhttps://a.com"]
+    assert set(tg.checks) == {10, 11}  # ignored posts aren't even looked at
+
+
+def test_full_scan_skips_ignored_topics(send, ignoring, tg):
+    send(10, [("url", "a.com")], thread_id=3, forum=True)
+    send(11, [("url", "b.com")], thread_id=IGNORED, forum=True)
+    tg.deleted.add(11)
+    assert asyncio.run(sweep_all(ignoring, tg.responder(0), CHAT_ID, None, forum=True)) == (1, 0)
+    assert ignoring.has_message(CHAT_ID, 11)
+
+
+def test_recheck_leaves_warnings_in_ignored_topics_alone(send, store, tg):
+    send(10, [("url", "a.com")], thread_id=3, forum=True)
+    assert send(11, [("url", "a.com")], thread_id=IGNORED, forum=True)  # warned while still visible
+    store.ignored_topics = frozenset({IGNORED})
+    tg.deleted.add(10)
+    tg.checks.clear()
+    asyncio.run(recheck(store, tg.responder(0), CHAT_ID, None, 0, forum=True))
+    assert tg.checks == [] and tg.warnings_for(11) == [f"{REPEATED_TEXT}\n{LINK}/3/10"]
+
+
+def test_taking_a_topic_off_the_list_brings_its_posts_back(send, ignoring):
+    send(10, [("url", "a.com")], thread_id=IGNORED, forum=True)
+    ignoring.ignored_topics = frozenset()
+    assert send(11, [("url", "a.com")], thread_id=3, forum=True) == [f"{REPEATED_TEXT}\n{LINK}/{IGNORED}/10"]
+
+
+def test_edit_in_ignored_topic_keeps_the_stored_copy_current(send, ignoring):
+    send(10, [("url", "a.com")], thread_id=IGNORED, forum=True)
+    send(10, [("url", "b.com")], thread_id=IGNORED, forum=True)
+    assert ignoring.message_links(CHAT_ID, 10) == ["b.com"]
+    send(10, ["no links now"], thread_id=IGNORED, forum=True)
+    assert not ignoring.has_message(CHAT_ID, 10)
+
+
+def test_general_can_be_ignored_by_its_topic_id(send, store, fscan):
+    send(10, [("url", "a.com")], forum=True)
+    send(11, [("url", "a.com")], forum=True)
+    assert fscan(general=True) != [NO_GENERAL_REPEATS_TEXT]
+    store.ignored_topics = frozenset({1})
+    assert fscan(general=True) == [NO_GENERAL_REPEATS_TEXT]
+
+
+def test_ignored_topics_are_read_from_a_comma_separated_list():
+    assert parse_ids(" 9, 24 ,") == {9, 24}
+    assert parse_ids("") == set()
+    store = Store(":memory:", parse_ids("9,24"))
+    assert store.is_ignored(9) and store.is_ignored(24) and not store.is_ignored(3) and not store.is_ignored(None)
+
+
+# --- design references ("#"-marked links) --------------------------------
+
+
+def test_extract_keeps_a_mark_inside_the_link():
+    # Telegram keeps "/#" in the link: "https://example.com/#" is one url entity.
+    msg = make_message(1, ["🎉 ref ", ("url", "https://example.com/#"), " and ", ("url", "b.com/#top")])
+    assert extract(msg) == (["https://example.com/#", "b.com/#top"], [])
+
+
+def test_extract_puts_back_a_mark_telegram_left_outside_the_link():
+    # ...but ends the link before a "#" that follows the domain: "example.com#" -> "example.com" + "#".
+    msg = make_message(1, ["🎉 ", ("url", "https://example.com"), "# then ", ("url", "b.com"), "#. And ", ("url", "c.com"), "#"])
+    assert extract(msg) == (["https://example.com#", "b.com#", "c.com#"], [])
+
+
+def test_extract_does_not_take_a_hashtag_for_a_mark():
+    msg = make_message(1, [("url", "a.com"), " ", ("hashtag", "#design"), " ", ("url", "b.com"), " # ", ("url", "c.com")])
+    assert extract(msg) == (["a.com", "b.com", "c.com"], ["#design"])
+
+
+def test_extract_mark_in_a_caption():
+    msg = make_message(1, ["shot of ", ("url", "example.com"), "#"], caption=True)
+    assert extract(msg) == (["example.com#"], [])
+
+
+def test_design_reference_is_not_a_repeat_of_the_plain_link(send):
+    send(10, [("url", "https://example.com/")], thread_id=3)
+    assert send(11, [("url", "https://example.com/#")], thread_id=3) == []
+    assert send(12, [("url", "https://example.com"), "#"], thread_id=7) == [f"{REPEATED_TEXT}\n{LINK}/3/11"]
+    assert send(13, [("url", "example.com")], thread_id=7) == [f"{REPEATED_TEXT}\n{LINK}/3/10"]
+
+
+def test_design_references_are_listed_as_their_own_repeats(send, scan):
+    send(10, [("url", "https://example.com/")])
+    send(11, [("url", "https://example.com/#")])
+    send(12, [("url", "example.com"), "#"])
+    send(13, [("url", "www.example.com")])
+    assert scan() == [
+        f"Repeated links: 2\n\nhttps://example.com/ (2×)\n{LINK}/10\n{LINK}/13"
+        f"\n\nhttps://example.com/# (2×)\n{LINK}/11\n{LINK}/12"
+    ]
+
+
+def test_design_reference_and_plain_link_are_both_listed_under_a_hashtag(send, tags):
+    send(10, [("hashtag", "#ui"), " ", ("url", "example.com")], thread_id=3, forum=True)
+    send(11, [("hashtag", "#ui"), " ", ("url", "example.com"), "#"], thread_id=3, forum=True)
+    assert tags(mode="urls") == ["Hashtag links: 1\n\n#ui (2)\nhttps://example.com\nhttps://example.com#"]
+
+
+def test_edit_adding_the_mark_takes_the_link_out_of_the_plain_ones(send):
+    send(10, [("url", "example.com")])
+    assert send(11, [("url", "example.com")]) == [f"{REPEATED_TEXT}\n{LINK}/10"]
+    assert send(11, [("url", "example.com"), "#"]) == []  # now a design reference, and the first one
+
+
+def test_edit_adding_the_mark_can_make_it_a_repeated_design_reference(send):
+    send(10, [("url", "example.com/#")])
+    assert send(11, [("url", "example.com")]) == []
+    assert send(11, [("url", "example.com"), "#"]) == [f"{REPEATED_TEXT}\n{LINK}/10"]
+
+
+def test_edit_removing_the_mark_makes_it_a_plain_link_again(send):
+    send(10, [("url", "example.com")])
+    send(11, [("url", "example.com/#")])
+    assert send(12, [("url", "example.com/#")]) == [f"{REPEATED_TEXT}\n{LINK}/11"]
+    assert send(12, [("url", "example.com/")]) == [f"{REPEATED_TEXT}\n{LINK}/10"]
+
+
+def test_marking_the_earlier_copy_updates_the_warnings_that_pointed_at_it(send, tg):
+    send(10, [("url", "example.com")])
+    send(11, [("url", "example.com")])
+    assert send(12, [("url", "example.com")]) == [f"{REPEATED_TEXT}\n{LINK}/10"]
+    send(10, [("url", "example.com"), "#"])  # the owner marks the original as a design reference
+    assert tg.warnings_for(11) == [] and tg.warnings_for(12) == [f"{REPEATED_TEXT}\n{LINK}/11"]
+
+
+def test_edit_removing_a_link_updates_later_warnings_right_away(send, tg):
+    send(10, [("url", "a.com")])
+    assert send(11, [("url", "a.com")]) == [f"{REPEATED_TEXT}\n{LINK}/10"]
+    send(10, ["changed my mind"])
+    assert tg.warnings_for(11) == []
+
+
+def test_upgrade_rekeys_design_references_stored_by_older_versions(tmp_path):
+    path = str(tmp_path / "db.sqlite")
+    store = Store(path)
+    # Before design references existed the "#" was dropped from the key (but kept in the raw url).
+    store.save_message(CHAT_ID, 10, 3, {"example.com": "https://example.com/#"}, [], 1)
+    store.save_message(CHAT_ID, 11, 3, {"example.com": "https://example.com/"}, [], 1)
+    store.save_message(CHAT_ID, 12, 7, {"example.com": "example.com#", "b.com/x": "b.com/x#frag"}, [], 1)
+    assert store.upgrade() == 2
+    assert store.link_candidates(CHAT_ID, "example.com#", 99) == [MessageRef(10, 3), MessageRef(12, 7)]
+    assert store.link_candidates(CHAT_ID, "example.com", 99) == [MessageRef(11, 3)]
+    assert store.message_links(CHAT_ID, 12) == ["example.com#", "b.com/x"]
+    store.save_message(CHAT_ID, 13, 3, {"example.com": "https://example.com/#"}, [], 1)  # can't happen any more
+    assert store.upgrade() == 0  # once only
+    store.close()
+    assert Store(path).upgrade() == 0
+
+
+def test_upgrade_of_a_new_database_does_nothing():
+    store = Store(":memory:")
+    assert store.upgrade() == 0 and store.is_empty()
+
+
+# --- "#"-marked links don't belong in a tier topic ------------------------
+
+TIER = 101
+TIERS = frozenset({TIER, 102, 103})
+
+
+def mark_warning(*urls):
+    return MARK_TEXT + "\n" + "\n".join(urls) + "\n\n" + MARK_ADVICE
+
+
+@pytest.fixture
+def tier(send):
+    """Like ``send``, but in a forum whose tier topics are 101-103; the message goes to 101 by default."""
+
+    def _send(message_id, parts, *, thread_id=TIER, **kw):
+        return send(message_id, parts, thread_id=thread_id, forum=True, tier_topics=TIERS, **kw)
+
+    return _send
+
+
+def test_marked_link_in_a_tier_topic_gets_a_reply_naming_it(tier):
+    replies = tier(10, ["new: ", ("url", "https://example.com/#"), " and ", ("url", "plain.com/x")])
+    assert replies == [mark_warning("https://example.com/#")]
+    assert "edit the message and remove it" in replies[0] and "design reference" in replies[0]
+
+
+def test_mark_left_outside_the_link_is_flagged_too(tier):
+    assert tier(10, [("url", "example.com"), "# ", ("url", "b.com/#")]) == [
+        mark_warning("https://example.com#", "https://b.com/#")
+    ]
+
+
+def test_marked_link_outside_the_tier_topics_is_fine(tier, send):
+    assert tier(10, [("url", "https://example.com/#")], thread_id=42) == []  # e.g. the design references topic
+    assert tier(11, [("url", "https://example.com/#x")], thread_id=None) == []  # General
+
+
+def test_no_tier_topics_means_no_such_reply(send):
+    assert send(10, [("url", "https://example.com/#")], thread_id=TIER, forum=True) == []
+
+
+def test_real_fragments_and_hashtags_get_no_mark_reply(tier):
+    parts = [("url", "example.com/#pricing"), " ", ("url", "b.com/#/route"), " ", ("url", "c.com"), " ", ("hashtag", "#x")]
+    assert tier(10, parts) == [NEW_HASHTAG_TEXT]
+
+
+def test_mark_reply_coexists_with_the_repeat_and_new_hashtag_replies(tier):
+    tier(10, [("url", "https://example.com/#")], thread_id=42)
+    replies = tier(11, [("url", "example.com"), "# ", ("hashtag", "#fresh")])
+    assert sorted(replies) == sorted(
+        [f"{REPEATED_TEXT}\n{LINK}/42/10", NEW_HASHTAG_TEXT, mark_warning("https://example.com#")]
+    )
+
+
+def test_edit_removing_the_mark_retracts_the_reply(tier, store):
+    assert tier(10, [("url", "https://example.com/#")])
+    assert tier(10, [("url", "https://example.com/")]) == []
+    assert store.get_warnings(CHAT_ID, 10) == {}
+
+
+def test_mark_reply_that_cannot_be_deleted_is_neutralised(tier, tg):
+    tier(10, [("url", "https://example.com/#")])
+    tg.undeletable.update(tg.posted)  # older than 48h
+    assert tier(10, [("url", "https://example.com/")]) == [RETRACTED_TEXT["mark"]]
+
+
+def test_mark_reply_is_not_duplicated_on_edits(tier, tg):
+    tier(10, [("url", "https://example.com/#")])
+    (wid,) = tg.posted
+    assert tier(10, ["typo fixed: ", ("url", "https://example.com/#")]) == [mark_warning("https://example.com/#")]
+    assert list(tg.posted) == [wid]
+
+
+def test_mark_reply_follows_the_links_on_edit(tier, tg):
+    tier(10, [("url", "https://example.com/#")])
+    (wid,) = tg.posted
+    assert tier(10, [("url", "https://other.com/#"), " ", ("url", "example.com"), "#"]) == [
+        mark_warning("https://other.com/#", "https://example.com#")
+    ]
+    assert list(tg.posted) == [wid]  # edited in place
+
+
+def test_edit_adding_a_mark_gets_the_reply(tier):
+    assert tier(10, [("url", "https://example.com/")]) == []
+    assert tier(10, [("url", "https://example.com/"), "#"]) == [mark_warning("https://example.com/#")]
+
+
+def test_mark_reply_goes_when_its_message_is_deleted(tier, store, tg):
+    tier(10, [("url", "https://example.com/#")])
+    tg.deleted.add(10)
+    asyncio.run(recheck(store, tg.responder(0), CHAT_ID, None, 0, forum=True))
+    assert tg.posted == {} and store.get_warnings(CHAT_ID, 10) == {}
+
+
+def test_marked_link_from_before_is_not_flagged_retroactively(tier, store):
+    store.save_message(CHAT_ID, 10, TIER, {"example.com#": "https://example.com/#"}, [], 0)  # e.g. imported
+    assert tier(10, ["edited ", ("url", "https://example.com/#")]) == []
+    assert tier(10, [("url", "https://example.com/#"), " ", ("url", "new.com/#")]) == [
+        mark_warning("https://example.com/#", "https://new.com/#")  # but a mark the edit adds is
+    ]
+
+
+def test_dismissed_mark_reply_stays_gone_until_another_mark_is_added(tier, tg):
+    tier(10, [("url", "https://example.com/#")])
+    tg.posted.clear()  # an admin deleted the reply
+    assert tier(10, [("url", "https://example.com/#"), " unrelated edit"]) == []
+    assert tier(10, [("url", "https://example.com/#"), " ", ("url", "b.com/#")]) == [
+        mark_warning("https://example.com/#", "https://b.com/#")
+    ]
+
+
+def test_ignored_topic_wins_over_tier_topic(tier, store):
+    store.ignored_topics = frozenset({TIER})
+    assert tier(10, [("url", "https://example.com/#")]) == []
+
+
+def test_tier_topic_ids_are_read_from_tier_topics():
+    assert tier_topic_ids("1=101, 2=102,3=103") == {101, 102, 103}
+    assert tier_topic_ids("") == frozenset()
+
+
+@pytest.mark.parametrize("raw", ["1=one", "101,102", "4=101", "1=101;2=102", "=", "1=101,,x"])
+def test_bad_tier_topics_switches_the_reply_off_instead_of_crashing(raw, caplog):
+    with caplog.at_level("WARNING", logger="links_watcher"):
+        assert tier_topic_ids(raw) == frozenset()
+    assert "TIER_TOPICS" in caplog.text and "not flagged" in caplog.text
+
+
+def test_incoming_messages_are_checked_against_the_tier_topics(store, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    seen = []
+
+    async def fake_handle(store, responder, incoming, *, tier_topics):
+        seen.append((incoming.message_id, tier_topics))
+
+    monkeypatch.setattr(bot_module, "handle", fake_handle)
+    app = build_app("1:x", store, set(), tier_topics={101, 102})
+    assert app.bot_data["tier_topics"] == {101, 102}
+    context = SimpleNamespace(bot=None, bot_data=app.bot_data)
+    asyncio.run(bot_module.on_message(SimpleNamespace(effective_message=make_message(7, ["x"])), context))
+    assert seen == [(7, {101, 102})]
+
+
+@pytest.mark.parametrize("raw, expected", [("1=101,2=102", {101, 102}), ("1=oops", set()), (None, set())])
+def test_startup_reads_tier_topics_and_survives_a_bad_value(monkeypatch, tmp_path, raw, expected):
+    from links_watcher import bot as bot_module
+
+    built = {}
+
+    def fake_build_app(token, store, allowed, *args, tier_topics, **kwargs):
+        built.update(store=store, tier_topics=tier_topics)
+        return SimpleNamespace(run_polling=lambda **kw: None)
+
+    monkeypatch.setattr(bot_module, "build_app", fake_build_app)
+    monkeypatch.setenv("BOT_TOKEN", "1:x")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "db.sqlite"))
+    monkeypatch.setenv("ARCHIVE_DIR", str(tmp_path / "none"))
+    monkeypatch.delenv("IGNORED_TOPIC_IDS", raising=False)
+    monkeypatch.delenv("ALLOWED_CHAT_IDS", raising=False)
+    if raw is None:
+        monkeypatch.delenv("TIER_TOPICS", raising=False)
+    else:
+        monkeypatch.setenv("TIER_TOPICS", raw)
+    bot_module.main()
+    assert built["tier_topics"] == expected
+    built["store"].close()
+
+
+# --- wiring: the background jobs and startup honour the rules above ------
+
+
+def test_background_recheck_knows_whether_the_chat_has_topics(store, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    seen = []
+
+    async def fake_recheck(store, responder, chat_id, username, since, *, lock, pause, forum):
+        seen.append((chat_id, username, forum))
+        raise asyncio.CancelledError  # one round is enough
+
+    async def get_chat(chat_id):
+        return SimpleNamespace(username="grp", is_forum=True)
+
+    monkeypatch.setattr(bot_module, "recheck", fake_recheck)
+    app = SimpleNamespace(
+        bot=SimpleNamespace(get_chat=get_chat),
+        bot_data={"store": store, "lock": asyncio.Lock(), "allowed_chats": {CHAT_ID}},
+    )
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(bot_module.recheck_loop(app, 0, 7))
+    assert seen == [(CHAT_ID, "grp", True)]
+
+
+def test_first_run_full_scan_knows_whether_the_chat_has_topics(store, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    seen = []
+
+    async def fake_sweep(store, responder, chat_id, username, *, pause, lock, forum):
+        seen.append((chat_id, username, forum))
+        return 1, 0
+
+    async def get_chat(chat_id):
+        return SimpleNamespace(username=None, is_forum=True)
+
+    monkeypatch.setattr(bot_module, "sweep_all", fake_sweep)
+    store.save_message(CHAT_ID, 10, 3, {"a.com": "a.com"}, [], 1)
+    app = SimpleNamespace(bot=SimpleNamespace(get_chat=get_chat), bot_data={"store": store, "lock": asyncio.Lock()})
+    asyncio.run(bot_module.initial_sweep(app))
+    assert seen == [(CHAT_ID, None, True)]
+
+
+def test_startup_reads_ignored_topics_and_upgrades_the_database(monkeypatch, tmp_path):
+    from links_watcher import bot as bot_module
+
+    db = str(tmp_path / "db.sqlite")
+    old = Store(db)  # as an older version left it: the "#" dropped from the key
+    old.save_message(CHAT_ID, 10, 3, {"example.com": "https://example.com/#"}, [], 1)
+    old.close()
+    built = {}
+
+    def fake_build_app(token, store, allowed, *args, **kwargs):
+        built.update(store=store, allowed=allowed)
+        return SimpleNamespace(run_polling=lambda **kw: None)
+
+    monkeypatch.setattr(bot_module, "build_app", fake_build_app)
+    for name, value in {
+        "BOT_TOKEN": "1:x", "DB_PATH": db, "ARCHIVE_DIR": str(tmp_path / "none"),
+        "ALLOWED_CHAT_IDS": str(CHAT_ID), "IGNORED_TOPIC_IDS": "9, 24",
+    }.items():
+        monkeypatch.setenv(name, value)
+    bot_module.main()
+    store = built["store"]
+    assert store.ignored_topics == {9, 24} and built["allowed"] == {CHAT_ID}
+    assert store.message_links(CHAT_ID, 10) == ["example.com#"]
+    store.close()
+
+
+def test_startup_without_ignored_topics(monkeypatch, tmp_path):
+    from links_watcher import bot as bot_module
+
+    built = {}
+    monkeypatch.setattr(
+        bot_module, "build_app",
+        lambda token, store, *a, **kw: built.update(store=store) or SimpleNamespace(run_polling=lambda **kw: None),
+    )
+    monkeypatch.setenv("BOT_TOKEN", "1:x")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "db.sqlite"))
+    monkeypatch.setenv("ARCHIVE_DIR", str(tmp_path / "none"))
+    monkeypatch.delenv("IGNORED_TOPIC_IDS", raising=False)
+    monkeypatch.delenv("ALLOWED_CHAT_IDS", raising=False)
+    bot_module.main()
+    assert built["store"].ignored_topics == frozenset()
+    built["store"].close()
 
 
 # --- deleted messages ----------------------------------------------------
@@ -800,8 +1303,8 @@ def test_scan_everything_reimports_then_sweeps(store, monkeypatch, tmp_path):
         calls.append(("import", str(directory), force))
         return 2
 
-    async def fake_sweep(store, responder, chat_id, username, *, pause=0.0, lock=None, on_progress=None):
-        calls.append(("sweep", chat_id, pause, lock is not None))
+    async def fake_sweep(store, responder, chat_id, username, *, pause=0.0, lock=None, on_progress=None, forum=False):
+        calls.append(("sweep", chat_id, pause, lock is not None, forum))
         if on_progress is not None:
             on_progress(94, 94)
         return 94, 1
@@ -820,10 +1323,10 @@ def test_scan_everything_reimports_then_sweeps(store, monkeypatch, tmp_path):
             "lock": asyncio.Lock(), "archive_dir": str(tmp_path),
         },
     )
-    update = SimpleNamespace(effective_message=make_message(1, []))
+    update = SimpleNamespace(effective_message=make_message(1, [], forum=True))
     asyncio.run(bot_module.on_scan_everything(update, context))
     assert calls[0] == ("import", str(tmp_path), True)  # force: re-read exports already imported
-    assert calls[1] == ("sweep", CHAT_ID, FULL_SCAN_PAUSE, True)
+    assert calls[1] == ("sweep", CHAT_ID, FULL_SCAN_PAUSE, True, True)
     assert calls[2][0] == "reply"
     assert "Exports re-read: 2" in calls[2][1][0]
     assert "Posts checked: 94" in calls[2][1][0]

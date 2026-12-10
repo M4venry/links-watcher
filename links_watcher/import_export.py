@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 from .checker import normalize_all
+from .normalize import DESIGN_MARK, is_design_reference, with_design_mark
 from .store import Store
 
 log = logging.getLogger("links_watcher")
@@ -38,10 +39,12 @@ def chat_id_from_export(data: dict) -> int:
 
 def _entities(msg: dict) -> tuple[list[str], list[str]]:
     urls, tags = [], []
-    for ent in msg.get("text_entities") or []:
+    entities = msg.get("text_entities") or []
+    for ent, following in zip(entities, [*entities[1:], {}]):
         kind = ent.get("type")
         if kind == "link":
-            urls.append(ent.get("text", ""))
+            # Telegram leaves a lone "#" out of the link: it then opens the next piece of text.
+            urls.append(with_design_mark(ent.get("text", ""), following.get("text", "")))
         elif kind == "text_link" and ent.get("href"):
             urls.append(ent["href"])
         elif kind == "hashtag":
@@ -83,15 +86,27 @@ def _topic_resolver(messages: list[dict]):
     return resolve
 
 
-def import_export(store: Store, data: dict, chat_id: int | None = None) -> tuple[int, int]:
-    """Load one export. Messages the bot already knows (seen live) are left alone."""
+def import_export(
+    store: Store, data: dict, chat_id: int | None = None, *, remark: bool = False
+) -> tuple[int, int]:
+    """Load one export. Messages the bot already knows (seen live) are left alone.
+
+    The one exception, with ``remark``: a link stored without its design-reference "#" gets it, if
+    the export shows the mark. Versions from before design references existed dropped a "#" that
+    Telegram had left outside the link, and an export is the only record of it.
+    """
     chat_id = chat_id if chat_id is not None else chat_id_from_export(data)
     all_messages = data.get("messages", [])
     resolve_topic = _topic_resolver(all_messages)
     count = 0
     for msg in sorted((m for m in all_messages if m.get("type") == "message"), key=lambda m: m["id"]):
         keys, tags = normalize_all(*_entities(msg))
-        if not keys and not tags or store.has_message(chat_id, msg["id"]):
+        if not keys and not tags:
+            continue
+        if store.has_message(chat_id, msg["id"]):
+            for key, raw in keys.items() if remark else ():
+                if is_design_reference(key):
+                    store.replace_link_key(chat_id, msg["id"], key.removesuffix(DESIGN_MARK), key, raw)
             continue
         ts = int(msg.get("date_unixtime") or 0)
         store.save_message(chat_id, msg["id"], resolve_topic(msg["id"]), keys, tags, ts)
@@ -106,7 +121,9 @@ def import_file(store: Store, path: Path, chat_id: int | None = None, force: boo
         log.debug("Already imported %s", path)
         return False
     data = json.loads(raw)
-    cid, count = import_export(store, data, chat_id)
+    # Marks are only restored the first time an export is read: on a re-read, what the bot has
+    # seen since (say, an edit that removed the "#") is newer than the export.
+    cid, count = import_export(store, data, chat_id, remark=not store.was_imported(sha))
     store.mark_imported(sha, str(path), cid, count)
     links, tags = store.stats(cid)
     log.info(
@@ -145,6 +162,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     store = Store(args.db)
+    store.upgrade()
     path = Path(args.path)
     if path.is_dir():
         if args.chat_id:

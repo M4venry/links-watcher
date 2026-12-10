@@ -99,3 +99,68 @@ def test_cli(tmp_path, capsys):
     assert "already imported" in capsys.readouterr().out
     main([str(tmp_path), "--db", db, "--force"])
     assert Store(db).stats(CHAT_ID) == (4, 1)
+
+
+# --- design references ("#"-marked links) --------------------------------
+
+MARKED_EXPORT = {
+    "name": "My group",
+    "type": "private_supergroup",
+    "id": 1234567890,
+    "messages": [
+        {"id": 1, "type": "service", "action": "topic_created", "title": "Design"},
+        {
+            "id": 2,
+            "type": "message",
+            "reply_to_message_id": 1,
+            "text_entities": [
+                # the mark inside the link ("/#"), then outside it ("site.com#"): both are how Telegram splits them
+                {"type": "link", "text": "https://inside.com/#"},
+                {"type": "plain", "text": " and "},
+                {"type": "link", "text": "https://outside.com"},
+                {"type": "plain", "text": "# but not "},
+                {"type": "link", "text": "plain.com"},
+                {"type": "plain", "text": " "},
+                {"type": "hashtag", "text": "#design"},
+                {"type": "plain", "text": " or "},
+                {"type": "link", "text": "https://fragment.com/#top"},
+            ],
+        },
+    ],
+}
+
+
+def test_import_recognises_design_references():
+    store = Store(":memory:")
+    import_export(store, MARKED_EXPORT)
+    assert store.message_links(CHAT_ID, 2) == ["inside.com#", "outside.com#", "plain.com", "fragment.com"]
+    assert store.message_hashtags(CHAT_ID, 2) == ["#design"]
+
+
+def write_export(tmp_path, data, name="ChatExport_1"):
+    folder = tmp_path / "archive" / name
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text(json.dumps(data), encoding="utf-8")
+    return tmp_path / "archive"
+
+
+def test_first_read_of_an_export_restores_marks_the_bot_never_stored(tmp_path):
+    # Seen live by an older version: Telegram left the "#" outside the link, so it was dropped.
+    store = Store(":memory:")
+    store.save_message(CHAT_ID, 2, 1, {"outside.com": "https://outside.com", "plain.com": "plain.com"}, ["#live"], 5)
+    assert import_archive_dir(store, write_export(tmp_path, MARKED_EXPORT)) == 1
+    assert store.message_links(CHAT_ID, 2) == ["outside.com#", "plain.com"]  # nothing else is touched
+    assert store.message_hashtags(CHAT_ID, 2) == ["#live"]
+    assert store.db.execute("SELECT raw_url FROM links WHERE url_key = 'outside.com#'").fetchone() == (
+        "https://outside.com#",
+    )
+
+
+def test_rereading_an_export_does_not_restore_marks(tmp_path):
+    store = Store(":memory:")
+    archive = write_export(tmp_path, MARKED_EXPORT)
+    import_archive_dir(store, archive)
+    # Since then the message was edited, live, to drop the mark: that is newer than the export.
+    store.save_message(CHAT_ID, 2, 1, {"outside.com": "https://outside.com"}, [], 5)
+    assert import_archive_dir(store, archive, force=True) == 1  # what /scan_everything does
+    assert store.message_links(CHAT_ID, 2) == ["outside.com"]

@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
+
+from .normalize import normalize_url
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS links (
@@ -37,7 +40,7 @@ CREATE INDEX IF NOT EXISTS hashtags_by_message ON hashtags (chat_id, message_id)
 CREATE TABLE IF NOT EXISTS warnings (
     chat_id             INTEGER NOT NULL,
     source_message_id   INTEGER NOT NULL,
-    kind                TEXT    NOT NULL,   -- 'link' | 'hashtag'
+    kind                TEXT    NOT NULL,   -- 'link' | 'hashtag' | 'mark' (a "#"-marked link in a tier topic)
     warning_message_id  INTEGER NOT NULL,
     text                TEXT    NOT NULL,
     PRIMARY KEY (chat_id, source_message_id, kind)
@@ -57,8 +60,10 @@ CREATE TABLE IF NOT EXISTS imports (
 # In a forum, messages outside any topic belong to General (topic id 1; the Bot API leaves the id
 # out). Messages imported from an export whose topic couldn't be worked out are stored the same way.
 GENERAL_TOPIC_ID = 1
-_TOPICS_ONLY = f" AND COALESCE(thread_id, {GENERAL_TOPIC_ID}) != {GENERAL_TOPIC_ID}"
-_GENERAL_ONLY = f" AND COALESCE(thread_id, {GENERAL_TOPIC_ID}) = {GENERAL_TOPIC_ID}"
+# Stored in PRAGMA user_version; bump it when the rules for link keys change, so that
+# ``Store.upgrade`` re-keys what older versions stored. 1: "#"-marked design references.
+SCHEMA_VERSION = 1
+_TOPIC = f"COALESCE({{}}thread_id, {GENERAL_TOPIC_ID})"  # a row's topic, General included
 
 
 @dataclass(frozen=True)
@@ -74,23 +79,46 @@ class Warning:
 
 
 class Store:
-    def __init__(self, path: str):
+    """``ignored_topics``: topics the bot must not see. Their rows stay in the database (so taking
+    a topic off the list brings its posts back) but every lookup of the chat's history skips them.
+    Only the per-message accessors (``message_*``, ``has_message``, warnings) still reach them.
+    """
+
+    def __init__(self, path: str, ignored_topics: Iterable[int] = ()):
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        self.ignored_topics = frozenset(int(topic) for topic in ignored_topics)
 
     def close(self) -> None:
         self.db.close()
+
+    def is_ignored(self, thread_id: int | None) -> bool:
+        """Is this topic on the ignore list? (No topic id means General.)"""
+        return (thread_id or GENERAL_TOPIC_ID) in self.ignored_topics
+
+    def _scope(self, where: str | None = None, alias: str = "") -> str:
+        """SQL that narrows rows to the visible ones: never an ignored topic, and with ``where``
+        only the ``"topics"`` (a forum's General left out) or only ``"general"``."""
+        topic = _TOPIC.format(alias)
+        sql = ""
+        if self.ignored_topics:
+            sql += f" AND {topic} NOT IN ({', '.join(map(str, sorted(self.ignored_topics)))})"
+        if where == "topics":
+            sql += f" AND {topic} != {GENERAL_TOPIC_ID}"
+        elif where == "general":
+            sql += f" AND {topic} = {GENERAL_TOPIC_ID}"
+        return sql
 
     # --- lookups ---------------------------------------------------------
 
     def all_message_ids(self, chat_id: int) -> list[int]:
         """Every message with a link or a hashtag, oldest first."""
         rows = self.db.execute(
-            "SELECT message_id FROM links WHERE chat_id = ? UNION "
-            "SELECT message_id FROM hashtags WHERE chat_id = ? ORDER BY message_id",
+            f"SELECT message_id FROM links WHERE chat_id = ?{self._scope()} UNION "
+            f"SELECT message_id FROM hashtags WHERE chat_id = ?{self._scope()} ORDER BY message_id",
             (chat_id, chat_id),
         )
         return [row[0] for row in rows]
@@ -107,11 +135,16 @@ class Store:
             for table in ("links", "hashtags", "warnings", "imports")
         )
 
-    def link_candidates(self, chat_id: int, key: str, before_message_id: int) -> list[MessageRef]:
-        """Earlier messages containing this link, oldest first."""
+    def link_candidates(
+        self, chat_id: int, key: str, before_message_id: int, *, topics_only: bool = False
+    ) -> list[MessageRef]:
+        """Earlier messages containing this link, oldest first.
+
+        ``topics_only`` leaves out a forum's General topic, whose posts never count as a copy.
+        """
         rows = self.db.execute(
-            "SELECT message_id, thread_id FROM links "
-            "WHERE chat_id = ? AND url_key = ? AND message_id < ? ORDER BY message_id",
+            "SELECT message_id, thread_id FROM links WHERE chat_id = ? AND url_key = ? AND message_id < ?"
+            f"{self._scope('topics' if topics_only else None)} ORDER BY message_id",
             (chat_id, key, before_message_id),
         )
         return [MessageRef(*row) for row in rows]
@@ -126,7 +159,7 @@ class Store:
         """
         rows = self.db.execute(
             "SELECT message_id, thread_id FROM hashtags "
-            f"WHERE chat_id = ? AND tag = ? AND message_id != ?{_TOPICS_ONLY if topics_only else ''} "
+            f"WHERE chat_id = ? AND tag = ? AND message_id != ?{self._scope('topics' if topics_only else None)} "
             "ORDER BY message_id DESC",
             (chat_id, tag, other_than_message_id),
         )
@@ -136,7 +169,7 @@ class Store:
         """Every hashtag in the chat, alphabetically, each with its messages oldest first."""
         rows = self.db.execute(
             "SELECT tag, message_id, thread_id FROM hashtags "
-            f"WHERE chat_id = ?{_TOPICS_ONLY if topics_only else ''} ORDER BY tag, message_id",
+            f"WHERE chat_id = ?{self._scope('topics' if topics_only else None)} ORDER BY tag, message_id",
             (chat_id,),
         )
         groups: dict[str, list[MessageRef]] = {}
@@ -152,9 +185,7 @@ class Store:
         Tags whose posts contain no links are left out. ``topics_only`` leaves out a forum's General
         topic. Links from a post are shared by every hashtag that post used.
         """
-        scope = (
-            f" AND COALESCE(h.thread_id, {GENERAL_TOPIC_ID}) != {GENERAL_TOPIC_ID}" if topics_only else ""
-        )
+        scope = self._scope("topics" if topics_only else None, alias="h.")
         rows = self.db.execute(
             "SELECT h.tag, h.message_id, l.url_key, l.raw_url FROM hashtags h "
             "JOIN links l ON l.chat_id = h.chat_id AND l.message_id = h.message_id "
@@ -171,7 +202,7 @@ class Store:
 
         ``where``: ``"topics"`` leaves out a forum's General topic, ``"general"`` looks only there.
         """
-        scope = {None: "", "topics": _TOPICS_ONLY, "general": _GENERAL_ONLY}[where]
+        scope = self._scope(where)
         rows = self.db.execute(
             f"SELECT url_key, message_id, thread_id, raw_url FROM links WHERE chat_id = ?{scope} AND url_key IN "
             f"(SELECT url_key FROM links WHERE chat_id = ?{scope} GROUP BY url_key HAVING COUNT(*) > 1) "
@@ -198,6 +229,15 @@ class Store:
         )
         return [row[0] for row in rows]
 
+    def message_topic(self, chat_id: int, message_id: int) -> int | None:
+        """The topic a stored message is in (None: General, a group without topics, or not stored)."""
+        row = self.db.execute(
+            "SELECT thread_id FROM links WHERE chat_id = ? AND message_id = ? UNION ALL "
+            "SELECT thread_id FROM hashtags WHERE chat_id = ? AND message_id = ? LIMIT 1",
+            (chat_id, message_id, chat_id, message_id),
+        ).fetchone()
+        return row[0] if row else None
+
     def link_warning_sources(self, chat_id: int, keys: list[str], after_message_id: int) -> list[int]:
         """Later messages that have a repeated-link warning and share one of ``keys``."""
         if not keys:
@@ -206,8 +246,8 @@ class Store:
         rows = self.db.execute(
             "SELECT DISTINCT w.source_message_id FROM warnings w JOIN links l "
             "ON l.chat_id = w.chat_id AND l.message_id = w.source_message_id "
-            f"WHERE w.chat_id = ? AND w.kind = 'link' AND w.source_message_id > ? AND l.url_key IN ({marks}) "
-            "ORDER BY w.source_message_id",
+            f"WHERE w.chat_id = ? AND w.kind = 'link' AND w.source_message_id > ? AND l.url_key IN ({marks})"
+            f"{self._scope(alias='l.')} ORDER BY w.source_message_id",
             (chat_id, after_message_id, *keys),
         )
         return [row[0] for row in rows]
@@ -217,9 +257,9 @@ class Store:
         rows = self.db.execute(
             "SELECT w.source_message_id, w.kind FROM warnings w WHERE w.chat_id = ? AND EXISTS ("
             "  SELECT 1 FROM links l WHERE l.chat_id = w.chat_id AND l.message_id = w.source_message_id"
-            "  AND l.created_at >= ? UNION ALL"
+            f"  AND l.created_at >= ?{self._scope(alias='l.')} UNION ALL"
             "  SELECT 1 FROM hashtags h WHERE h.chat_id = w.chat_id AND h.message_id = w.source_message_id"
-            "  AND h.created_at >= ?) "
+            f"  AND h.created_at >= ?{self._scope(alias='h.')}) "
             "ORDER BY w.source_message_id",
             (chat_id, since, since),
         )
@@ -314,9 +354,42 @@ class Store:
 
     def stats(self, chat_id: int) -> tuple[int, int]:
         links = self.db.execute(
-            "SELECT COUNT(DISTINCT url_key) FROM links WHERE chat_id = ?", (chat_id,)
+            f"SELECT COUNT(DISTINCT url_key) FROM links WHERE chat_id = ?{self._scope()}", (chat_id,)
         ).fetchone()[0]
         tags = self.db.execute(
-            "SELECT COUNT(DISTINCT tag) FROM hashtags WHERE chat_id = ?", (chat_id,)
+            f"SELECT COUNT(DISTINCT tag) FROM hashtags WHERE chat_id = ?{self._scope()}", (chat_id,)
         ).fetchone()[0]
         return links, tags
+
+    # --- upgrades --------------------------------------------------------
+
+    def upgrade(self) -> int:
+        """Bring a database written by an older version in line with today's link keys (once).
+
+        Every link's key is recomputed from its stored raw url; returns how many changed. A row is
+        left alone if its url no longer yields a key, or if the message already holds the new key.
+        """
+        if self.db.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            return 0
+        rows = self.db.execute("SELECT rowid, url_key, raw_url FROM links").fetchall()
+        changed = 0
+        with self.db:
+            for rowid, key, raw in rows:
+                new = normalize_url(raw)
+                if new and new != key:
+                    changed += self.db.execute(
+                        "UPDATE OR IGNORE links SET url_key = ? WHERE rowid = ?", (new, rowid)
+                    ).rowcount
+            self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        return changed
+
+    def replace_link_key(self, chat_id: int, message_id: int, old_key: str, new_key: str, raw: str) -> bool:
+        """Re-key one stored link of a message. False if it doesn't hold ``old_key`` (or already holds the new one)."""
+        with self.db:
+            return bool(
+                self.db.execute(
+                    "UPDATE OR IGNORE links SET url_key = ?, raw_url = ? "
+                    "WHERE chat_id = ? AND message_id = ? AND url_key = ?",
+                    (new_key, raw, chat_id, message_id, old_key),
+                ).rowcount
+            )

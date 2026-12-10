@@ -6,6 +6,8 @@ A [Telegram](https://core.telegram.org/bots) bot for groups (topics supported) t
 - Someone posts a link that was already posted before, in any topic? The bot replies with
   *Repeated link found!* and links to every earlier copy.
 - Someone uses a hashtag nobody has used yet? The bot replies *A new hashtag is created!*
+- Someone posts a link ending in a bare `#` in a tier topic? The bot replies *Link ending in "#"
+  found!* (see [Design references](#design-references-links-ending-in-)).
 
 The Bot API can't search old messages, so the bot keeps its own SQLite database of every
 link and hashtag it sees — and can backfill history from Telegram chat exports.
@@ -17,8 +19,8 @@ The bot fills in Telegram's `/` command menu on startup, so no BotFather setup i
 | Command | What it does |
 |---|---|
 | `/help` | List the commands. |
-| `/scan_links` | List every link currently posted more than once, with a link to each copy. |
-| `/scan_general_links` | Same, but only in the General topic. |
+| `/repeated_links` | List every link currently posted more than once in the topics, with a link to each copy. |
+| `/general_repeated_links` | Same, but only among the posts of the General topic. |
 | `/scan_everything` | Re-read all chat exports, then check every stored post still exists and forget deleted ones. |
 | `/hashtags` | List all hashtags used, alphabetically, with post counts. |
 | `/hashtag_links` | List each hashtag with the actual web links posted under it. |
@@ -33,9 +35,57 @@ scan never looks stuck; when it ends the same message becomes the result, or
 `Scan failed, please try again.` if it raised. Start and end are logged too
 (`Scan of chat ... started/done in ...`).
 
-The **General** topic is excluded from hashtag checks: tags posted there are never flagged
-and don't count as uses, so a tag listed there still counts as new the first time it's used
-in a topic. Repeated links *are* flagged in General.
+## What is left out
+
+**The General topic** is for discussion, not posts, so nothing in it is checked. A link or
+hashtag posted there is never flagged, and never counts as an earlier copy or an earlier use:
+a link first dropped in General and later posted in a topic is not a repeat, and a tag listed
+in General is still new the first time a topic uses it. `/general_repeated_links` is the one
+place General's posts are compared, with each other only. (A group without topics has no
+General; everything in it is checked.)
+
+**Ignored topics.** Topics listed in `IGNORED_TOPIC_IDS` are invisible to the bot: no replies
+there, their posts never count as an earlier copy or use, and every command leaves them out
+(so does the duplicate check of `links-watcher post`). This also covers what was stored before
+the topic was put on the list. The posts are still kept in the database, only skipped, so
+taking a topic off the list brings them back. A topic's id is the number before the message id
+in a link to any of its messages (`https://t.me/c/<chat>/<topic id>/<message id>`); General is `1`.
+
+## Design references (links ending in `#`)
+
+Append a bare `#` to a link to post a site as a design reference: `https://example.com/#` or
+`https://example.com#`. Marked links live in a world of their own:
+
+- a marked link is never a repeat of the plain one (`example.com#` vs `example.com`), and the
+  other way round;
+- marked links repeat each other, by the usual comparison rules, with the usual reply, and
+  the listing commands show them as separate entries (with the `#`).
+
+Only a lone `#` at the very end is the mark. A real fragment (`example.com/#pricing`,
+`example.com/#/route`) is ignored as before, and so is a hashtag after a space
+(`example.com #design`). The `#` may be followed by sentence punctuation (`example.com#.`).
+
+Editing a message to add or remove the `#` moves the link between the two worlds at once: its
+own reply is added, changed or removed, and so are the replies on later posts that pointed at it.
+
+**Not in the tier topics.** Design references don't belong in the tier topics (the topics named
+in `TIER_TOPICS`). A message there with a `#`-marked link gets a reply, *Link ending in "#"
+found!*, that names the link and says what to do: remove the `#` if it is a stray one (it often
+comes along when copying from a browser), or post the link where design references go. It
+behaves like the other replies: one per message, alongside a repeated-link or new-hashtag reply
+if those apply too; edited when the marked links change; removed when an edit takes the `#` away
+or the message is deleted; and not brought back by an unrelated edit once an admin has deleted
+it. The link is still stored and compared as a design reference. Without `TIER_TOPICS` there is
+no such reply, and a malformed value only switches it off (with a line in the log), it does not
+stop the bot. Messages already there when this was introduced are not flagged.
+
+*Marked links posted before this feature existed.* Telegram keeps the `#` inside the link
+when the link has a path (`example.com/#`) and leaves it outside when it doesn't
+(`example.com#`). Old posts of the first kind are fixed automatically, once, when the new
+version first starts. Old posts of the second kind were stored without the `#`, so they stay
+plain links until the message is edited (any edit will do), or until a chat export containing
+them is read for the first time. `/scan_everything` does not fix them: it only re-reads exports
+it has already seen, and then never touches what the bot knows.
 
 ## How links are compared
 
@@ -43,6 +93,8 @@ Two links count as the same when they have the same **site + path**. Ignored: sc
 `www.`/`m.`/`mobile.` prefixes, trailing `/`, `#fragment`, `?query string`, host case, and
 default ports. So `http://www.Example.com/blog/post/` matches `example.com/blog/post`,
 but `example.com/a` ≠ `example.com/b`.
+A lone `#` at the very end of a link is not a fragment but a mark: see
+[Design references](#design-references-links-ending-in-).
 
 **Exceptions:** on sites where the query string *is* the page id (`youtube.com/watch?v=`,
 `news.ycombinator.com/item?id=`, a few Facebook URLs, …) only that parameter is kept, and
@@ -70,7 +122,8 @@ pip/venv workflow works too.
    | `ALLOWED_CHAT_IDS` | Comma-separated chat ids the bot reacts to. Leave empty on the first run, read the id from the logs, then fill it in — otherwise the bot works in *any* group it's added to. |
    | `DB_PATH` | Where the SQLite database lives (default `data/links_watcher.db`). |
    | `RECHECK_MINUTES`, `RECHECK_DAYS` | Background re-check for deleted messages behind warnings (0 = off). |
-   | `TIER_TOPICS` | Only for [`links-watcher post`](#posting-as-the-bot-links-watcher-post): the forum topic id of each tier, e.g. `1=101,2=102,3=103`. |
+   | `IGNORED_TOPIC_IDS` | Comma-separated topic ids the bot must not see, e.g. `201,202` (see [What is left out](#what-is-left-out)). Empty = none. |
+   | `TIER_TOPICS` | The forum topic id of each tier, e.g. `1=101,2=102,3=103`. Used by [`links-watcher post --tier`](#posting-as-the-bot-links-watcher-post), and by the bot to flag `#`-marked links posted in those topics. Optional. |
 
 4. Run:
 
@@ -93,7 +146,7 @@ There is also `links-watcher-import archive/` to import chat exports manually
 Another program can publish a message into a topic with the bot's own token:
 
 ```bash
-links-watcher post --tier {1,2,3} --text-file PATH [--dry-run] [--allow-duplicate]
+links-watcher post --tier {1,2,3} --text-file PATH [--dry-run] [--allow-duplicate] [--allow-design-reference]
 links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads the text from stdin
 ```
 
@@ -104,6 +157,12 @@ links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads 
 - **Before sending**, the links in the text are compared with the database, by the same rules as
   everywhere else. If one is already stored, nothing is sent, the earlier posts are listed and the
   exit code is 3. `--allow-duplicate` posts anyway. Hashtags no topic has used yet are listed too.
+  Copies in General or in an ignored topic don't count, `#`-marked design references are only
+  compared with each other, and a post *into* General or an ignored topic isn't checked at all.
+- A link ending in a bare `#` in a post for a tier topic (chosen with `--tier`, or with `--topic`
+  and the id of one) is refused as well, with exit code 6: the bot would answer such a message
+  from a person with a warning. Remove the `#`, or pass `--allow-design-reference` to send it as
+  it is (the bot never sees its own messages, so no warning follows).
 - **After sending**, the message is stored exactly as if the bot had seen it arrive (bots never
   receive their own messages), so the listing commands and later repeated-link warnings include it.
 - `--dry-run` does all the checks against the database but sends and stores nothing.
@@ -119,6 +178,7 @@ links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads 
 | 3 | Not sent: a link in the text was already posted. |
 | 4 | **Sent**, but storing it failed. The link is still printed; don't send it again. |
 | 5 | Unknown: the connection failed mid-request, so the message may or may not be there. Check the topic before retrying. |
+| 6 | Not sent: a `#`-marked link (a design reference) in a post for a tier topic. |
 
 A rate limit (HTTP 429) is waited out and retried; nothing else is retried, so one run never
 posts twice.
