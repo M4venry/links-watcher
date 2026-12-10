@@ -53,6 +53,12 @@ MARK_ADVICE = (
 MAX_REPLY_LEN = 4000  # Telegram allows 4096 (UTF-16 units); leave headroom
 
 
+def says_message_missing(description: str) -> bool:
+    """Does this Telegram error say the message is gone (rather than the chat, or a right)?"""
+    text = description.lower()
+    return "message" in text and ("not found" in text or "invalid" in text) and "chat" not in text
+
+
 class Responder(Protocol):
     async def message_exists(self, chat_id: int, message_id: int) -> bool: ...
     async def reply(self, text: str) -> int: ...

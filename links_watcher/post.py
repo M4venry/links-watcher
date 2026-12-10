@@ -3,6 +3,7 @@
     links-watcher post --tier {1,2,3} --text-file PATH [--dry-run] [--allow-duplicate]
                        [--allow-design-reference] [--allow-archived]
     links-watcher post --topic ID --text-file -        # explicit topic, text from stdin
+    links-watcher post --batch PATH [--start N] [--dry-run]   # many messages, one process
 
 Bots never receive their own messages, so a message sent here is also stored exactly as if the
 bot had seen it arrive: the listing commands and later repeated-link checks include it.
@@ -19,16 +20,25 @@ warning. ``--allow-design-reference`` sends it anyway.
 A link an admin archived with /archive stops the post as well (exit 7), with the date and the
 reason of the archiving. ``--allow-archived`` sends it anyway.
 
+The text of every message sent is kept in the database (``links-watcher show`` prints it). A text
+that was already posted to the same topic stops the post like a repeated link does (exit 3,
+``--allow-duplicate``): a command run twice by mistake does not post twice.
+
+``--batch`` reads many messages (a JSON array, or one JSON object per line) and sends them from
+one process. Every item is checked first, and nothing is sent unless all of them pass. Sending is
+paced to Telegram's limit for one group, each link is printed the moment its message is out, and
+the first failure stops the batch with a line saying where to pick up (``--start N``).
+
 The text goes out as plain text (no parse_mode, so nothing in it ever needs escaping), with one
 piece of formatting: a line starting with "Watch out:" is sent in bold, through a message entity.
 
-Output: stdout carries one line and only on success, the t.me link of the new message. Everything
-else goes to stderr. Exit codes:
+Output: stdout carries one line per message sent and nothing else, the t.me link of the new
+message. Everything else goes to stderr. Exit codes:
 
     0  sent and recorded (or a clean --dry-run)
     1  not sent: Telegram refused it, or the configuration is wrong
     2  not sent: bad command line
-    3  not sent: a link in the text was already posted
+    3  not sent: a link in the text, or the very same text, was already posted
     4  SENT, but recording it in the database failed
     5  unknown: the connection failed mid-request, the message may or may not be there
     6  not sent: a "#"-marked link (a design reference) in a post for a tier topic
@@ -52,8 +62,10 @@ import re
 import sqlite3
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -66,6 +78,9 @@ MAX_TEXT_LEN = 4096  # Telegram's limit for one message, in UTF-16 code units
 HTTP_TIMEOUT = 30.0
 MAX_ATTEMPTS = 5  # sends tried while Telegram keeps answering 429
 MAX_RETRY_WAIT = 300  # a longer flood wait is reported instead of slept through
+# Telegram lets a bot send about 20 messages a minute into one group: a batch waits this long
+# between two sends, and a 429 is still waited out on top of it.
+BATCH_PAUSE = 3.0
 TIERS = (1, 2, 3)
 
 EXIT_OK, EXIT_ERROR, EXIT_DUPLICATE, EXIT_NOT_RECORDED, EXIT_UNKNOWN, EXIT_MARKED, EXIT_ARCHIVED = 0, 1, 3, 4, 5, 6, 7
@@ -79,9 +94,25 @@ class PostError(Exception):
         self.code = code
 
 
+class TelegramRefused(PostError):
+    """Telegram answered a call with a clear no; ``description`` is the reason it gave."""
+
+    def __init__(self, description: str):
+        super().__init__(f"Telegram refused the message: {description}")
+        self.description = description
+
+
+_prog = "post"  # the command that is running, shown in front of every diagnostic
+
+
+def set_prog(name: str) -> None:
+    global _prog
+    _prog = name
+
+
 def say(text: str) -> None:
-    """Diagnostics go to stderr, so stdout holds nothing but the new message's link."""
-    print(f"post: {text}", file=sys.stderr)
+    """Diagnostics go to stderr, so stdout holds nothing but results (for post: the new link)."""
+    print(f"{_prog}: {text}", file=sys.stderr)
 
 
 # --- configuration -------------------------------------------------------
@@ -173,22 +204,76 @@ def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def read_text(source: str) -> str:
-    """The message text from a file, or stdin for '-'. Always UTF-8, whatever the locale is."""
+def read_source(source: str, what: str = "text") -> str:
+    """A file's content, or stdin's for '-'. Always UTF-8, whatever the locale is."""
     try:
         raw = sys.stdin.buffer.read() if source == "-" else Path(source).read_bytes()
     except OSError as err:
-        raise PostError(f"cannot read the text file: {err.strerror or err}") from None
+        raise PostError(f"cannot read the {what} file: {err.strerror or err}") from None
     try:
-        text = raw.decode("utf-8-sig")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        raise PostError("the text is not valid UTF-8") from None
+        raise PostError(f"the {what} is not valid UTF-8") from None
+
+
+def clean_text(text: str) -> str:
+    """A message text as it will be sent; empty or too long is an error."""
     text = text.replace("\r\n", "\n").strip()  # Telegram trims the ends as well
     if not text:
         raise PostError("the text is empty")
     if (length := utf16_len(text)) > MAX_TEXT_LEN:
         raise PostError(f"the text is {length} characters; Telegram allows {MAX_TEXT_LEN} per message (not split)")
     return text
+
+
+def read_text(source: str) -> str:
+    """The message text from a file, or stdin for '-'."""
+    return clean_text(read_source(source))
+
+
+ALLOW_FLAGS = ("allow_duplicate", "allow_design_reference", "allow_archived")
+
+
+def read_batch(source: str, target_keys: tuple[str, ...] = ("tier", "topic")) -> list[dict]:
+    """The items of a batch: a JSON array of objects, or one JSON object per line (JSON Lines).
+
+    Each item holds ``text``, where it goes (``target_keys``: for a post ``tier`` or ``topic``),
+    and optionally the allow flags as booleans. Anything else is an error, so that a misspelt key
+    never passes for a default.
+    """
+    raw = read_source(source, "batch")
+    try:
+        if raw.lstrip().startswith("["):
+            items = json.loads(raw)
+        else:
+            items = []
+            for number, line in enumerate(raw.splitlines(), 1):
+                if line.strip():
+                    try:
+                        items.append(json.loads(line))
+                    except ValueError as err:
+                        raise ValueError(f"line {number}: {err}") from None
+    except ValueError as err:
+        raise PostError(f"the batch is not valid JSON ({err}); expected an array of objects or one object per line")
+    if not items:
+        raise PostError("the batch holds no items")
+    known = {*target_keys, "text", *ALLOW_FLAGS}
+    for number, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise PostError(f"batch item {number} is not a JSON object")
+        if unknown := sorted(set(item) - known):
+            raise PostError(f"batch item {number} has unknown key(s) {', '.join(unknown)} (known: {', '.join(sorted(known))})")
+        if not isinstance(item.get("text"), str):
+            raise PostError(f'batch item {number} needs a "text" string')
+        if not any(item.get(key) is not None for key in target_keys):
+            raise PostError(f"batch item {number} needs {' or '.join(repr(key) for key in target_keys)}")
+        for key in ("tier", "topic"):
+            if key in target_keys and item.get(key) is not None and type(item[key]) is not int:
+                raise PostError(f"batch item {number}: {key!r} must be a whole number")
+        for flag in ALLOW_FLAGS:
+            if not isinstance(item.get(flag, False), bool):
+                raise PostError(f"batch item {number}: {flag!r} must be true or false")
+    return items
 
 
 BOLD_PREFIX = "Watch out:"  # a line starting with this is sent in bold
@@ -288,34 +373,49 @@ def stored_copies(store: Store, chat_id: int, keys: Mapping[str, str]) -> dict[s
     return {key: refs for key, refs in found.items() if refs}
 
 
-def new_hashtags(store: Store, chat_id: int, tags: list[str]) -> list[str]:
-    """Tags no stored topic post uses yet (uses in General don't count, as for the bot)."""
-    return [tag for tag in tags if not store.hashtag_candidates(chat_id, tag, 0, topics_only=True)]
+def new_hashtags(store: Store, chat_id: int, tags: list[str], other_than: int = 0) -> list[str]:
+    """Tags no stored topic post uses yet (uses in General don't count, as for the bot).
+
+    ``other_than``: a message being edited, whose own use of a tag doesn't make it known.
+    """
+    return [tag for tag in tags if not store.hashtag_candidates(chat_id, tag, other_than, topics_only=True)]
 
 
 def record(store: Store, chat_id: int, message: Mapping) -> int | None:
     """Store a message Telegram returned the way ``checker.handle`` stores an arriving one.
 
     Returns the topic id it was filed under. Like the bot, a message with no links or hashtags
-    isn't stored.
+    isn't stored among the links and hashtags; its text is kept either way.
     """
     message_id = int(message["message_id"])
     # message_thread_id is also set for plain reply chains, so only trust it in topics.
     thread_id = message.get("message_thread_id") if message.get("is_topic_message") else None
     keys, tags = normalize_all(*extract_from_message(message))
+    posted_at = int(message.get("date") or time.time())
     if keys or tags:
-        store.save_message(chat_id, message_id, thread_id, keys, tags, int(message.get("date") or time.time()))
+        store.save_message(chat_id, message_id, thread_id, keys, tags, posted_at)
+    if isinstance(message.get("text"), str):  # the words too: the tables above hold only links and tags
+        store.save_text(chat_id, message_id, thread_id, message["text"], posted_at)
     return thread_id
 
 
 # --- Telegram ------------------------------------------------------------
 
 
-def call_api(token: str, method: str, payload: dict) -> dict:
+def call_api(
+    token: str,
+    method: str,
+    payload: dict,
+    *,
+    unknown: str = "the message may or may not have been posted",
+    undone: str = "not sent",
+) -> Any:
     """One Bot API call; returns the ``result``. Waits out 429s; never puts the token in an error.
 
     Only a 429 is retried: Telegram is then known not to have acted. A connection that fails
-    mid-request is *not* retried, because the message may already have been posted.
+    mid-request is *not* retried, because the message may already have been posted (``unknown``
+    says that in the caller's words, ``undone`` what a call Telegram never acted on left undone).
+    A clear refusal raises ``TelegramRefused``.
     """
     body = json.dumps(payload).encode()
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -331,7 +431,7 @@ def call_api(token: str, method: str, payload: dict) -> dict:
         except Exception as err:  # URLError, timeouts, TLS, resets... all of them may quote the URL
             reason = str(getattr(err, "reason", None) or err or type(err).__name__).replace(token, "<token>")
             raise PostError(
-                f"connection to Telegram failed ({reason}); the message may or may not have been posted",
+                f"connection to Telegram failed ({reason}); {unknown}",
                 EXIT_UNKNOWN,
             ) from None
         try:
@@ -340,23 +440,21 @@ def call_api(token: str, method: str, payload: dict) -> dict:
             answer = None
         if not isinstance(answer, dict):
             answer = {}
-        if answer.get("ok") and isinstance(answer.get("result"), dict):
+        if answer.get("ok") is True and answer.get("result") is not None:
             return answer["result"]
         description = str(answer.get("description") or f"HTTP {status}").replace(token, "<token>")
         if status == 429 or answer.get("error_code") == 429:
             wait = int((answer.get("parameters") or {}).get("retry_after") or 1)
             if wait > MAX_RETRY_WAIT:
-                raise PostError(f"Telegram rate limit: retry after {wait}s (not sent)")
+                raise PostError(f"Telegram rate limit: retry after {wait}s ({undone})")
             if attempt < MAX_ATTEMPTS:
                 say(f"rate limited by Telegram; retrying in {wait + 1}s (attempt {attempt}/{MAX_ATTEMPTS})")
                 time.sleep(wait + 1)
                 continue
-            raise PostError(f"still rate limited by Telegram after {MAX_ATTEMPTS} attempts (not sent)")
+            raise PostError(f"still rate limited by Telegram after {MAX_ATTEMPTS} attempts ({undone})")
         if status >= 500 or not answer:
-            raise PostError(
-                f"Telegram answered {description}; the message may or may not have been posted", EXIT_UNKNOWN
-            )
-        raise PostError(f"Telegram refused the message: {description}")
+            raise PostError(f"Telegram answered {description}; {unknown}", EXIT_UNKNOWN)
+        raise TelegramRefused(description)
     raise AssertionError("unreachable")
 
 
@@ -372,7 +470,7 @@ def send_message(token: str, chat_id: int, topic: int, text: str, entities: list
     if topic != GENERAL_TOPIC_ID:  # General has no thread id in the Bot API: leaving it out lands there
         payload["message_thread_id"] = topic
     message = call_api(token, "sendMessage", payload)
-    if not isinstance(message.get("message_id"), int):
+    if not isinstance(message, dict) or not isinstance(message.get("message_id"), int):
         raise PostError("Telegram's answer holds no message id; the message may or may not be posted", EXIT_UNKNOWN)
     return message
 
@@ -383,21 +481,213 @@ def send_message(token: str, chat_id: int, topic: int, text: str, entities: list
 _TOKEN_RE = re.compile(r"\d+:[\w\-]+")
 
 
+def bot_token(config: Mapping[str, str]) -> str:
+    token = config.get("BOT_TOKEN", "").strip()
+    if not token:
+        raise PostError("BOT_TOKEN is not set")
+    if not _TOKEN_RE.fullmatch(token):  # also keeps odd characters out of the request URL
+        raise PostError("BOT_TOKEN does not look like a bot token (expected 123456:ABC...)")
+    return token
+
+
+def database_path(config: Mapping[str, str]) -> str:
+    db_path = config.get("DB_PATH") or "data/links_watcher.db"
+    # Opening a missing file would create an empty database: every duplicate check would pass,
+    # and the message would be recorded where the bot never looks.
+    if not os.path.isfile(db_path):
+        raise PostError(f"no database at {db_path}; run this where the bot's database is (check DB_PATH)")
+    return db_path
+
+
+def open_store(config: Mapping[str, str], chat_id: int) -> Store:
+    db_path = database_path(config)
+    store = Store(db_path, parse_ignored_topics(config.get("IGNORED_TOPIC_IDS", "")))
+    say(f"database {db_path} ({len(store.all_message_ids(chat_id))} posts tracked for this chat)")
+    return store
+
+
+@dataclass
+class Checked:
+    """A text that went through the checks made before sending (or before an edit)."""
+
+    topic: int
+    text: str
+    keys: dict[str, str]  # its links, key -> as written
+    tags: list[str]
+    bold: list[dict]
+    unchecked: bool  # for General or an ignored topic: nothing was compared
+    in_tier: bool
+    marks: dict[str, str]
+    archived: dict
+    error: PostError | None = None  # what refuses it, if anything does
+
+
+def check_text(
+    store: Store,
+    chat_id: int,
+    topic: int,
+    text: str,
+    config: Mapping[str, str],
+    allow: Any,
+    note: Callable[[str], None] = say,
+    *,
+    editing: int | None = None,
+) -> Checked:
+    """Compare a text with the database and report what is found through ``note``.
+
+    ``allow`` carries the three ``allow_*`` flags. Nothing is raised for a refusal: it is returned
+    as ``error``, so a batch can look at every item before deciding.
+
+    ``editing``: the message this text is about to replace. Like the bot on an edited message,
+    only what the edit adds is checked; what the message already held is left alone.
+    """
+    keys, tags = normalize_all(*extract_from_text(text))
+    old_keys = store.message_links(chat_id, editing) if editing is not None else []
+    old_tags = store.message_hashtags(chat_id, editing) if editing is not None else []
+    added = {key: raw for key, raw in keys.items() if key not in old_keys}
+    nothing = "nothing sent" if editing is None else "nothing changed"
+    # What the bot wouldn't check on arrival isn't checked here either.
+    unchecked = topic == GENERAL_TOPIC_ID or store.is_ignored(topic)
+    if unchecked:
+        note(f"{'General' if topic == GENERAL_TOPIC_ID else 'an ignored topic'}: links and hashtags are not checked")
+    copies = {} if unchecked else stored_copies(store, chat_id, added)
+    for key, refs in copies.items():
+        kind = "design reference" if is_design_reference(key) else "link"
+        note(f"{kind} already posted: {keys[key]}")
+        for ref in refs:
+            note(f"  earlier post: {message_link(chat_id, None, ref)}")
+    # A design reference in a tier topic: the bot answers those with a warning when people post them.
+    in_tier = not unchecked and is_tier_topic(topic, config)
+    marks = marked_links(added) if in_tier else {}
+    for raw in marks.values():
+        note(f'link ending in "#" (a design reference) in a post for a tier topic: {raw}')
+    # A link an admin archived: the bot answers those with a warning too.
+    archived = {} if unchecked else store.archived_links(chat_id, added)
+    for key, entry in archived.items():
+        reason = " ".join(entry.reason.split()) or NO_REASON_TEXT
+        note(f"archived link: {keys[key]} (archived on {archive_date(entry.archived_at)}: {reason})")
+    # The very same text, already posted here from the command line: most likely a rerun.
+    twins = store.posts_with_text(chat_id, topic, text) if editing is None else []
+    for ref in twins:
+        note(f"the same text was already posted to this topic: {message_link(chat_id, None, ref)}")
+
+    error = None
+    if marks and not allow.allow_design_reference:
+        error = PostError(
+            f'refused, {len(marks)} link(s) ending in "#" do not belong in a tier topic; {nothing} '
+            '(remove the "#", or --allow-design-reference overrides)',
+            EXIT_MARKED,
+        )
+    elif archived and not allow.allow_archived:
+        error = PostError(
+            f"refused, {len(archived)} link(s) were archived by an admin; {nothing} (--allow-archived overrides)",
+            EXIT_ARCHIVED,
+        )
+    elif copies and not allow.allow_duplicate:
+        error = PostError(
+            f"refused, {len(copies)} link(s) already posted; {nothing} (--allow-duplicate overrides)",
+            EXIT_DUPLICATE,
+        )
+    elif twins and not allow.allow_duplicate:
+        error = PostError(
+            f"refused, this exact text was already posted to this topic; {nothing} (--allow-duplicate overrides)",
+            EXIT_DUPLICATE,
+        )
+    bold = bold_entities(text)
+    if error is None:
+        fresh = [] if unchecked else new_hashtags(store, chat_id, tags, editing or 0)
+        marked = sum(map(is_design_reference, keys))
+        note(f"links: {len(keys)} ({marked} of them #-marked design references, {len(copies)} already posted)")
+        note(f"hashtags: {' '.join(tags) or 'none'}")
+        note(f"new hashtags: {' '.join(fresh) or 'none'}")
+        if editing is not None:
+            note(f"hashtags added: {' '.join(tag for tag in tags if tag not in old_tags) or 'none'}")
+            note(f"hashtags removed: {' '.join(tag for tag in old_tags if tag not in tags) or 'none'}")
+            note(f"links added: {' '.join(added.values()) or 'none'}")
+            note(f"links removed: {' '.join(key for key in old_keys if key not in keys) or 'none'}")
+        for entity in bold:
+            note(f"bold line: {entity_text(text, entity)}")
+        if not bold:
+            note(f'bold lines: none (no line starts with "{BOLD_PREFIX}")')
+    return Checked(topic, text, keys, tags, bold, unchecked, in_tier, marks, archived, error)
+
+
+def late_warnings(
+    store: Store, chat_id: int, message: Mapping, checked: Checked, note: Callable[[str], None] = say
+) -> None:
+    """Telegram's own link detection is what got recorded; say so if it saw what the checks didn't."""
+    sent_keys = normalize_all(*extract_from_message(message))[0]
+    with contextlib.suppress(sqlite3.Error):
+        late = {} if checked.unchecked else stored_copies(store, chat_id, sent_keys)
+        for key, refs in late.items():
+            if key not in checked.keys and len(refs) > 1:
+                note(f"warning: the sent message repeats a link not spotted before sending: {key}")
+    if checked.bold and not any(entity.get("type") == "bold" for entity in message.get("entities") or []):
+        note("warning: Telegram did not keep the bold formatting of the message")
+    with contextlib.suppress(sqlite3.Error):
+        for key in {} if checked.unchecked else store.archived_links(chat_id, sent_keys):
+            if key not in checked.archived and key not in checked.keys:
+                note(f"warning: the sent message holds an archived link not spotted before sending: {key}")
+    if checked.in_tier:
+        for key in marked_links(sent_keys):
+            if key not in checked.marks and key not in checked.keys:
+                note(f'warning: the sent message holds a link ending in "#" not spotted before sending: {key}')
+
+
+def deliver(
+    store: Store, token: str, chat_id: int, checked: Checked, note: Callable[[str], None] = say
+) -> None:
+    """Send a checked text, record it, and print the new message's link on stdout."""
+    topic = checked.topic
+    where = "General" if topic == GENERAL_TOPIC_ID else f"topic {topic}"
+    message = send_message(token, chat_id, topic, checked.text, checked.bold)
+    # From here on the message is out: whatever happens, its link must reach stdout.
+    message_id = int(message["message_id"])
+    asked = None if topic == GENERAL_TOPIC_ID else topic
+    try:
+        thread_id = record(store, chat_id, message)
+    except Exception as err:
+        print(message_link(chat_id, None, MessageRef(message_id, asked)), flush=True)
+        raise PostError(
+            f"SENT as message {message_id}, but recording it failed ({type(err).__name__}: {err}); "
+            "do not send it again",
+            EXIT_NOT_RECORDED,
+        ) from None
+    if thread_id != asked:
+        note(f"warning: asked for {where}, but Telegram filed the message under topic {thread_id}")
+    late_warnings(store, chat_id, message, checked, note)
+    note(f"sent to {where} and recorded as message {message_id}")
+    print(message_link(chat_id, None, MessageRef(message_id, thread_id)), flush=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="links-watcher post",
-        description="Publish a plain-text message into a forum topic as the bot, and record it in the database.",
-        epilog="stdout: the t.me link of the new message, on success only. "
-        "Exit codes: 0 ok, 1 not sent, 2 bad usage, 3 duplicate link (not sent), "
+        description="Publish a plain-text message into a forum topic as the bot, and record it in the database. "
+        "With --batch: many messages from one process.",
+        epilog="stdout: the t.me link of each new message, and nothing else. "
+        "Exit codes: 0 ok, 1 not sent, 2 bad usage, 3 duplicate link or text (not sent), "
         "4 sent but not recorded, 5 unknown whether sent, 6 #-marked link for a tier topic (not sent), "
-        "7 archived link (not sent).",
+        "7 archived link (not sent). A batch stops at the first failure with that item's code.",
     )
     parser.add_argument("--tier", type=int, choices=TIERS, help="post to this tier's topic (looked up in TIER_TOPICS)")
     parser.add_argument("--topic", type=int, metavar="ID", help="post to this forum topic id; overrides --tier")
-    parser.add_argument("--text-file", required=True, metavar="PATH", help="UTF-8 file holding the text; - reads stdin")
+    parser.add_argument("--text-file", metavar="PATH", help="UTF-8 file holding the text; - reads stdin")
+    parser.add_argument(
+        "--batch",
+        metavar="PATH",
+        help="send many messages: a JSON array, or one JSON object per line, of "
+        '{"tier": N or "topic": ID, "text": "...", "allow_duplicate": false, "allow_design_reference": false, '
+        '"allow_archived": false}; - reads stdin',
+    )
+    parser.add_argument(
+        "--start", type=int, default=1, metavar="N", help="with --batch: begin at item N (to pick up a stopped batch)"
+    )
     parser.add_argument("--dry-run", action="store_true", help="check everything, but send and record nothing")
     parser.add_argument(
-        "--allow-duplicate", action="store_true", help="post even if a link in the text was already posted"
+        "--allow-duplicate",
+        action="store_true",
+        help="post even if a link in the text, or the same text, was already posted",
     )
     parser.add_argument(
         "--allow-design-reference",
@@ -411,131 +701,163 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
-    token = config.get("BOT_TOKEN", "").strip()
-    if not token:
-        raise PostError("BOT_TOKEN is not set")
-    if not _TOKEN_RE.fullmatch(token):  # also keeps odd characters out of the request URL
-        raise PostError("BOT_TOKEN does not look like a bot token (expected 123456:ABC...)")
+    token = bot_token(config)
     chat_id = single_chat_id(config.get("ALLOWED_CHAT_IDS", ""))
     topic = resolve_topic(args.tier, args.topic, config)
-    db_path = config.get("DB_PATH") or "data/links_watcher.db"
-    # Opening a missing file would create an empty database: every duplicate check would pass,
-    # and the message would be recorded where the bot never looks.
-    if not os.path.isfile(db_path):
-        raise PostError(f"no database at {db_path}; run this where the bot's database is (check DB_PATH)")
+    database_path(config)  # a missing database is reported before the text is read
     text = read_text(args.text_file)
-
-    ignored_topics = parse_ignored_topics(config.get("IGNORED_TOPIC_IDS", ""))
-    store = Store(db_path, ignored_topics)
+    store = open_store(config, chat_id)
     try:
-        say(f"database {db_path} ({len(store.all_message_ids(chat_id))} posts tracked for this chat)")
-        keys, tags = normalize_all(*extract_from_text(text))
-        # What the bot wouldn't check on arrival isn't checked here either.
-        unchecked = topic == GENERAL_TOPIC_ID or store.is_ignored(topic)
-        if unchecked:
-            say(f"{'General' if topic == GENERAL_TOPIC_ID else 'an ignored topic'}: links and hashtags are not checked")
-        copies = {} if unchecked else stored_copies(store, chat_id, keys)
-        for key, refs in copies.items():
-            kind = "design reference" if is_design_reference(key) else "link"
-            say(f"{kind} already posted: {keys[key]}")
-            for ref in refs:
-                say(f"  earlier post: {message_link(chat_id, None, ref)}")
-        # A design reference in a tier topic: the bot answers those with a warning when people post them.
-        in_tier = not unchecked and is_tier_topic(topic, config)
-        marks = marked_links(keys) if in_tier else {}
-        for raw in marks.values():
-            say(f'link ending in "#" (a design reference) in a post for a tier topic: {raw}')
-        if marks and not args.allow_design_reference:
-            raise PostError(
-                f'refused, {len(marks)} link(s) ending in "#" do not belong in a tier topic; nothing sent '
-                '(remove the "#", or --allow-design-reference overrides)',
-                EXIT_MARKED,
+        checked = check_text(store, chat_id, topic, text, config, args)
+        if checked.error is not None:
+            raise checked.error
+        if args.dry_run:
+            where = "General" if topic == GENERAL_TOPIC_ID else f"topic {topic}"
+            say(
+                f"dry run: would send {utf16_len(text)} characters to {where}, {len(checked.bold)} line(s) in bold; "
+                "nothing sent, nothing recorded"
             )
-        # A link an admin archived: the bot answers those with a warning too.
-        archived = {} if unchecked else store.archived_links(chat_id, keys)
-        for key, entry in archived.items():
-            reason = " ".join(entry.reason.split()) or NO_REASON_TEXT
-            say(f"archived link: {keys[key]} (archived on {archive_date(entry.archived_at)}: {reason})")
-        if archived and not args.allow_archived:
-            raise PostError(
-                f"refused, {len(archived)} link(s) were archived by an admin; nothing sent "
-                "(--allow-archived overrides)",
-                EXIT_ARCHIVED,
-            )
-        if copies and not args.allow_duplicate:
-            raise PostError(
-                f"refused, {len(copies)} link(s) already posted; nothing sent (--allow-duplicate overrides)",
-                EXIT_DUPLICATE,
-            )
-        fresh = [] if unchecked else new_hashtags(store, chat_id, tags)
-        marked = sum(map(is_design_reference, keys))
-        say(f"links: {len(keys)} ({marked} of them #-marked design references, {len(copies)} already posted)")
-        say(f"hashtags: {' '.join(tags) or 'none'}")
-        say(f"new hashtags: {' '.join(fresh) or 'none'}")
-        bold = bold_entities(text)
-        for entity in bold:
-            say(f"bold line: {entity_text(text, entity)}")
-        if not bold:
-            say(f'bold lines: none (no line starts with "{BOLD_PREFIX}")')
+            return EXIT_OK
+        deliver(store, token, chat_id, checked)
+        return EXIT_OK
+    finally:
+        store.close()
 
-        where = "General" if topic == GENERAL_TOPIC_ID else f"topic {topic}"
+
+def item_allow(item: Mapping, args: argparse.Namespace) -> argparse.Namespace:
+    """A batch item's allow flags; one given on the command line holds for every item."""
+    return argparse.Namespace(**{flag: bool(item.get(flag)) or getattr(args, flag) for flag in ALLOW_FLAGS})
+
+
+def span(numbers: list[int]) -> str:
+    """'none', 'item 3' or 'items 3-7' for a run of consecutive item numbers."""
+    if not numbers:
+        return "none"
+    return f"item {numbers[0]}" if len(numbers) == 1 else f"items {numbers[0]}-{numbers[-1]}"
+
+
+def report_stop(done: str, number: int, total: int, finished: list[int], code: int, resume: str | None) -> None:
+    """After a batch stopped at item ``number``: what went out, what didn't, and how to go on."""
+    say(f"batch stopped at item {number} of {total}")
+    say(f"{done}: {span(finished)}" + (" (their links are on stdout)" if finished else ""))
+    if code == EXIT_NOT_RECORDED:
+        say(f"item {number}: {done.upper()} as well (its link is on stdout), but not recorded")
+    elif code == EXIT_UNKNOWN:
+        say(f"item {number}: UNKNOWN, it may or may not have gone through; look at the topic before going on")
+    else:
+        say(f"item {number}: not {done}")
+    say(f"not attempted: {span(list(range(number + 1, total + 1)))}")
+    if resume:
+        say(resume)
+
+
+def run_batch(args: argparse.Namespace, config: Mapping[str, str]) -> int:
+    token = bot_token(config)
+    chat_id = single_chat_id(config.get("ALLOWED_CHAT_IDS", ""))
+    database_path(config)
+    items = read_batch(args.batch)
+    total = len(items)
+    if not 1 <= args.start <= total:
+        raise PostError(f"--start {args.start} is outside the batch (it holds {total} item(s))")
+    store = open_store(config, chat_id)
+    try:
+        # First every item is checked, against the database and against the items before it.
+        plans: list[tuple[int, Checked]] = []
+        failed: list[tuple[int, PostError]] = []
+        links: dict[str, int] = {}  # link key -> the first item holding it
+        texts: dict[tuple[int, str], int] = {}
+        for number, item in enumerate(items, 1):
+            if number < args.start:
+                continue
+
+            def note(line: str, number: int = number) -> None:
+                say(f"item {number}: {line}")
+
+            allow = item_allow(item, args)
+            try:
+                topic = resolve_topic(item.get("tier"), item.get("topic"), config)
+                checked = check_text(store, chat_id, topic, clean_text(item["text"]), config, allow, note)
+                error = checked.error
+                if error is None and not allow.allow_duplicate:
+                    twin = texts.get((topic, checked.text))
+                    shared = [] if checked.unchecked else [key for key in checked.keys if key in links]
+                    if shared:
+                        error = PostError(
+                            f"refused, link already in item {links[shared[0]]} of this batch: "
+                            f"{checked.keys[shared[0]]}; nothing sent (allow_duplicate overrides)",
+                            EXIT_DUPLICATE,
+                        )
+                    elif twin:
+                        error = PostError(
+                            f"refused, same text and topic as item {twin} of this batch; nothing sent "
+                            "(allow_duplicate overrides)",
+                            EXIT_DUPLICATE,
+                        )
+            except PostError as err:
+                error = err
+            if error is not None:
+                note(f"error: {error}")
+                failed.append((number, error))
+                continue
+            if not checked.unchecked:
+                for key in checked.keys:
+                    links.setdefault(key, number)
+            texts.setdefault((topic, checked.text), number)
+            plans.append((number, checked))
+        if failed:
+            numbers = ", ".join(str(number) for number, _ in failed)
+            raise PostError(
+                f"{len(failed)} of {total} item(s) failed the checks (item {numbers}); nothing sent", failed[0][1].code
+            )
         if args.dry_run:
             say(
-                f"dry run: would send {utf16_len(text)} characters to {where}, {len(bold)} line(s) in bold; "
+                f"dry run: would send {len(plans)} message(s), about {int((len(plans) - 1) * BATCH_PAUSE)}s; "
                 "nothing sent, nothing recorded"
             )
             return EXIT_OK
 
-        message = send_message(token, chat_id, topic, text, bold)
-        # From here on the message is out: whatever happens, its link must reach stdout.
-        message_id = int(message["message_id"])
-        asked = None if topic == GENERAL_TOPIC_ID else topic
-        try:
-            thread_id = record(store, chat_id, message)
-        except Exception as err:
-            print(message_link(chat_id, None, MessageRef(message_id, asked)), flush=True)
-            raise PostError(
-                f"SENT as message {message_id}, but recording it failed ({type(err).__name__}: {err}); "
-                "do not send it again",
-                EXIT_NOT_RECORDED,
-            ) from None
-        if thread_id != asked:
-            say(f"warning: asked for {where}, but Telegram filed the message under topic {thread_id}")
-        # Telegram's own link detection is what got recorded; say so if it saw a repeat we didn't.
-        with contextlib.suppress(sqlite3.Error):
-            late = {} if unchecked else stored_copies(store, chat_id, normalize_all(*extract_from_message(message))[0])
-            for key, refs in late.items():
-                if key not in keys and len(refs) > 1:
-                    say(f"warning: the sent message repeats a link not spotted before sending: {key}")
-        if bold and not any(entity.get("type") == "bold" for entity in message.get("entities") or []):
-            say("warning: Telegram did not keep the bold formatting of the message")
-        with contextlib.suppress(sqlite3.Error):
-            sent_keys = normalize_all(*extract_from_message(message))[0]
-            for key in {} if unchecked else store.archived_links(chat_id, sent_keys):
-                if key not in archived:
-                    say(f"warning: the sent message holds an archived link not spotted before sending: {key}")
-        if in_tier:
-            for key in marked_links(normalize_all(*extract_from_message(message))[0]):
-                if key not in marks:
-                    say(f'warning: the sent message holds a link ending in "#" not spotted before sending: {key}')
-        say(f"sent to {where} and recorded as message {message_id}")
-        print(message_link(chat_id, None, MessageRef(message_id, thread_id)), flush=True)
+        sent: list[int] = []
+        for number, checked in plans:
+            if sent:
+                time.sleep(BATCH_PAUSE)
+            try:
+                deliver(store, token, chat_id, checked, lambda line, number=number: say(f"item {number}: {line}"))
+            except PostError as err:
+                say(f"item {number}: error: {err}")
+                if err.code == EXIT_NOT_RECORDED:
+                    resume = None if number == total else f"to send the rest: rerun with --start {number + 1}"
+                elif err.code == EXIT_UNKNOWN:
+                    resume = f"to go on: rerun with --start {number} if it is not there, --start {number + 1} if it is"
+                else:
+                    resume = f"to send the rest: fix item {number}, then rerun with --start {number}"
+                report_stop("sent", number, total, sent, err.code, resume)
+                return err.code
+            sent.append(number)
+        say(f"batch done: {len(sent)} message(s) sent and recorded")
         return EXIT_OK
     finally:
         store.close()
 
 
 def main(argv: list[str] | None = None) -> int:
+    set_prog("post")
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.tier is None and args.topic is None:
+    if args.batch is not None:
+        if args.tier is not None or args.topic is not None or args.text_file is not None:
+            parser.error("--batch takes each item's tier or topic and text from the batch, not from the command line")
+    elif args.text_file is None:
+        parser.error("one of --text-file or --batch is required")
+    elif args.tier is None and args.topic is None:
         parser.error("one of --tier or --topic is required")
+    elif args.start != 1:
+        parser.error("--start only goes with --batch")
     try:
-        return run(args, load_config(os.environ))
+        return (run_batch if args.batch is not None else run)(args, load_config(os.environ))
     except PostError as err:
         say(f"error: {err}")
         return err.code
-    except sqlite3.Error as err:  # only raised before sending; after it, run() handles database errors itself
+    except sqlite3.Error as err:  # only raised before sending; after it, deliver() handles database errors itself
         say(f"error: database problem ({err}); nothing sent")
         return EXIT_ERROR
 

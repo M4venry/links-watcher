@@ -63,6 +63,18 @@ CREATE TABLE IF NOT EXISTS archived (
 );
 CREATE INDEX IF NOT EXISTS archived_by_message ON archived (chat_id, message_id);
 
+-- The text of every message posted or edited from the command line (links-watcher post / edit).
+-- The tables above hold only links and hashtags; this keeps the words, link-less posts included.
+CREATE TABLE IF NOT EXISTS posts (
+    chat_id     INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    thread_id   INTEGER,
+    text        TEXT    NOT NULL,
+    posted_at   INTEGER NOT NULL,
+    edited_at   INTEGER,            -- set by links-watcher edit
+    PRIMARY KEY (chat_id, message_id)
+);
+
 -- Chat exports already loaded (by content hash), so each is imported once.
 CREATE TABLE IF NOT EXISTS imports (
     sha256       TEXT PRIMARY KEY,
@@ -80,6 +92,7 @@ GENERAL_TOPIC_ID = 1
 # Stored in PRAGMA user_version; bump it when the rules for link keys change, so that
 # ``Store.upgrade`` re-keys what older versions stored. 1: "#"-marked design references.
 SCHEMA_VERSION = 1
+BUSY_TIMEOUT = 30.0  # seconds a write waits for another process's transaction to end
 _TOPIC = f"COALESCE({{}}thread_id, {GENERAL_TOPIC_ID})"  # a row's topic, General included
 
 
@@ -107,6 +120,16 @@ class Archived:
     thread_id: int | None = None
 
 
+@dataclass(frozen=True)
+class Post:
+    """The kept text of a message the command line posted or edited."""
+
+    text: str
+    thread_id: int | None
+    posted_at: int
+    edited_at: int | None = None
+
+
 class Store:
     """``ignored_topics``: topics the bot must not see. Their rows stay in the database (so taking
     a topic off the list brings its posts back) but every lookup of the chat's history skips them.
@@ -116,7 +139,9 @@ class Store:
     def __init__(self, path: str, ignored_topics: Iterable[int] = ()):
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.db = sqlite3.connect(path)
+        # The bot and the command line write to the same file: wait out the other writer's
+        # (short) transaction instead of failing with "database is locked".
+        self.db = sqlite3.connect(path, timeout=BUSY_TIMEOUT)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         self.ignored_topics = frozenset(int(topic) for topic in ignored_topics)
@@ -161,7 +186,7 @@ class Store:
         """No history, warnings or imports yet: a brand-new database."""
         return not any(
             self.db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
-            for table in ("links", "hashtags", "warnings", "imports", "archived")
+            for table in ("links", "hashtags", "warnings", "imports", "archived", "posts")
         )
 
     def link_candidates(
@@ -275,6 +300,15 @@ class Store:
         )
         return dict(rows.fetchall())
 
+    def message_created_at(self, chat_id: int, message_id: int) -> int | None:
+        """When a stored message was posted (None if it isn't stored)."""
+        row = self.db.execute(
+            "SELECT created_at FROM links WHERE chat_id = ? AND message_id = ? UNION ALL "
+            "SELECT created_at FROM hashtags WHERE chat_id = ? AND message_id = ? LIMIT 1",
+            (chat_id, message_id, chat_id, message_id),
+        ).fetchone()
+        return row[0] if row else None
+
     def link_warning_sources(self, chat_id: int, keys: list[str], after_message_id: int) -> list[int]:
         """Later messages that have a repeated-link warning and share one of ``keys``."""
         if not keys:
@@ -348,11 +382,56 @@ class Store:
             self.db.execute(
                 "DELETE FROM warnings WHERE chat_id = ? AND source_message_id = ?", (chat_id, message_id)
             )
+            self.db.execute("DELETE FROM posts WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
         return orphans
 
     def _delete_message_rows(self, chat_id: int, message_id: int) -> None:
         for table in ("links", "hashtags"):
             self.db.execute(f"DELETE FROM {table} WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+
+    # --- kept texts ------------------------------------------------------
+
+    def save_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        thread_id: int | None,
+        text: str,
+        posted_at: int,
+        edited_at: int | None = None,
+    ) -> None:
+        """Keep the text of a message the command line posted (or, with ``edited_at``, edited).
+
+        A message whose text is already kept keeps its ``posted_at``.
+        """
+        with self.db:
+            self.db.execute(
+                "INSERT INTO posts VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (chat_id, message_id) DO UPDATE "
+                "SET thread_id = excluded.thread_id, text = excluded.text, edited_at = excluded.edited_at",
+                (chat_id, message_id, thread_id, text, posted_at, edited_at),
+            )
+
+    def post(self, chat_id: int, message_id: int) -> Post | None:
+        """The kept text of a message, if the command line posted or edited it."""
+        row = self.db.execute(
+            "SELECT text, thread_id, posted_at, edited_at FROM posts WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        ).fetchone()
+        return Post(*row) if row else None
+
+    def post_ids(self, chat_id: int) -> list[int]:
+        """Every message with a kept text, oldest first (link-less ones included)."""
+        rows = self.db.execute("SELECT message_id FROM posts WHERE chat_id = ? ORDER BY message_id", (chat_id,))
+        return [row[0] for row in rows]
+
+    def posts_with_text(self, chat_id: int, topic: int, text: str) -> list[MessageRef]:
+        """Messages in ``topic`` whose kept text is exactly ``text``, oldest first."""
+        rows = self.db.execute(
+            f"SELECT message_id, thread_id FROM posts WHERE chat_id = ? AND text = ? AND {_TOPIC.format('')} = ? "
+            "ORDER BY message_id",
+            (chat_id, text, topic),
+        )
+        return [MessageRef(*row) for row in rows]
 
     # --- bot warnings ----------------------------------------------------
 

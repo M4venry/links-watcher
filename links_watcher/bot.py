@@ -23,6 +23,7 @@ from .checker import (
     list_archived,
     list_hashtags,
     recheck,
+    says_message_missing,
     scan_repeats,
     sweep_all,
     unarchive_links,
@@ -79,8 +80,7 @@ def _seconds(retry_after: float | timedelta) -> float:
 
 
 def _is_missing(err: BadRequest) -> bool:
-    text = err.message.lower()
-    return "message" in text and ("not found" in text or "invalid" in text) and "chat" not in text
+    return says_message_missing(err.message)
 
 
 class TelegramResponder:
