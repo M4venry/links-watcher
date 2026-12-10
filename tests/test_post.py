@@ -140,11 +140,11 @@ def run(tmp_path, capsys):
 
 
 def test_parse_tier_topics():
-    assert post.parse_tier_topics("1=17, 2=9,3=24") == {1: 17, 2: 9, 3: 24}
+    assert post.parse_tier_topics("1=101, 2=102,3=103") == {1: 101, 2: 102, 3: 103}
     assert post.parse_tier_topics("") == {}
 
 
-@pytest.mark.parametrize("raw", ["1:17", "1=", "x=5", "1=abc", "4=17", "17"])
+@pytest.mark.parametrize("raw", ["1:101", "1=", "x=5", "1=abc", "4=101", "101"])
 def test_parse_tier_topics_rejects_bad_entries(raw):
     with pytest.raises(post.PostError):
         post.parse_tier_topics(raw)
@@ -161,13 +161,13 @@ def test_read_env_file(tmp_path):
     path = tmp_path / ".env"
     path.write_text(
         "# comment\n\nBOT_TOKEN=1:abc\nexport ALLOWED_CHAT_IDS='-1001'\n"
-        'DB_PATH="data/my db.db"\nTIER_TOPICS=1=17,2=9  # tiers\nnot a pair\n'
+        'DB_PATH="data/my db.db"\nTIER_TOPICS=1=101,2=102  # tiers\nnot a pair\n'
     )
     assert post.read_env_file(path) == {
         "BOT_TOKEN": "1:abc",
         "ALLOWED_CHAT_IDS": "-1001",
         "DB_PATH": "data/my db.db",
-        "TIER_TOPICS": "1=17,2=9",
+        "TIER_TOPICS": "1=101,2=102",
     }
     assert post.read_env_file(tmp_path / "missing") == {}
 
@@ -411,9 +411,9 @@ def test_copy_in_general_does_not_count(run, tg, store):
 
 
 def test_copy_in_an_ignored_topic_does_not_count(run, tg, store, monkeypatch):
-    store.save_message(CHAT_ID, 10, 9, {"example.com/a": "https://example.com/a"}, ["#hidden"], 1)
+    store.save_message(CHAT_ID, 10, 301, {"example.com/a": "https://example.com/a"}, ["#hidden"], 1)
     assert run("https://example.com/a", "--dry-run")[0] == 3
-    monkeypatch.setenv("IGNORED_TOPIC_IDS", "9, 24")
+    monkeypatch.setenv("IGNORED_TOPIC_IDS", "301, 302")
     code, _, err = run("https://example.com/a #hidden", "--dry-run")
     assert code == 0 and "new hashtags: #hidden" in err
     assert "(0 posts tracked" in err

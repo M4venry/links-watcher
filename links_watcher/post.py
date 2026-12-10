@@ -165,7 +165,7 @@ def parse_ignored_topics(raw: str) -> set[int]:
 
 
 def parse_tier_topics(raw: str) -> dict[int, int]:
-    """'1=17,2=9,3=24' -> {1: 17, 2: 9, 3: 24} (tier -> forum topic id)."""
+    """'1=101,2=102,3=103' -> {1: 101, 2: 102, 3: 103} (tier -> forum topic id)."""
     topics: dict[int, int] = {}
     for part in (p for p in raw.replace(" ", "").split(",") if p):
         tier, sep, topic = part.partition("=")
@@ -532,6 +532,7 @@ def check_text(
     note: Callable[[str], None] = say,
     *,
     editing: int | None = None,
+    ignoring: int | None = None,
 ) -> Checked:
     """Compare a text with the database and report what is found through ``note``.
 
@@ -540,6 +541,9 @@ def check_text(
 
     ``editing``: the message this text is about to replace. Like the bot on an edited message,
     only what the edit adds is checked; what the message already held is left alone.
+
+    ``ignoring``: a message that does not count as an earlier copy of this text or of its links
+    (the original of a post being moved). Everything else is checked as for a new post.
     """
     keys, tags = normalize_all(*extract_from_text(text))
     old_keys = store.message_links(chat_id, editing) if editing is not None else []
@@ -551,6 +555,9 @@ def check_text(
     if unchecked:
         note(f"{'General' if topic == GENERAL_TOPIC_ID else 'an ignored topic'}: links and hashtags are not checked")
     copies = {} if unchecked else stored_copies(store, chat_id, added)
+    if ignoring is not None:
+        copies = {key: [ref for ref in refs if ref.message_id != ignoring] for key, refs in copies.items()}
+        copies = {key: refs for key, refs in copies.items() if refs}
     for key, refs in copies.items():
         kind = "design reference" if is_design_reference(key) else "link"
         note(f"{kind} already posted: {keys[key]}")
@@ -568,6 +575,7 @@ def check_text(
         note(f"archived link: {keys[key]} (archived on {archive_date(entry.archived_at)}: {reason})")
     # The very same text, already posted here from the command line: most likely a rerun.
     twins = store.posts_with_text(chat_id, topic, text) if editing is None else []
+    twins = [ref for ref in twins if ref.message_id != ignoring]
     for ref in twins:
         note(f"the same text was already posted to this topic: {message_link(chat_id, None, ref)}")
 
@@ -595,7 +603,7 @@ def check_text(
         )
     bold = bold_entities(text)
     if error is None:
-        fresh = [] if unchecked else new_hashtags(store, chat_id, tags, editing or 0)
+        fresh = [] if unchecked else new_hashtags(store, chat_id, tags, editing or ignoring or 0)
         marked = sum(map(is_design_reference, keys))
         note(f"links: {len(keys)} ({marked} of them #-marked design references, {len(copies)} already posted)")
         note(f"hashtags: {' '.join(tags) or 'none'}")

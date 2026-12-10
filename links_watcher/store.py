@@ -75,6 +75,20 @@ CREATE TABLE IF NOT EXISTS posts (
     PRIMARY KEY (chat_id, message_id)
 );
 
+-- Posts moved to another topic by links-watcher move: a copy is sent there, then the original is
+-- removed. The row is written before the copy is sent and kept afterwards, so a run that is
+-- repeated (after a dropped connection, say) never sends a second copy.
+CREATE TABLE IF NOT EXISTS moves (
+    chat_id         INTEGER NOT NULL,
+    message_id      INTEGER NOT NULL,   -- the original
+    thread_id       INTEGER,            -- the topic it was in (it is forgotten once it is removed)
+    target_topic    INTEGER NOT NULL,
+    new_message_id  INTEGER,            -- the copy, once it is known to be out
+    outcome         TEXT,               -- how the original ended: 'deleted' | 'note'; NULL while unfinished
+    started_at      INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+
 -- Chat exports already loaded (by content hash), so each is imported once.
 CREATE TABLE IF NOT EXISTS imports (
     sha256       TEXT PRIMARY KEY,
@@ -128,6 +142,16 @@ class Post:
     thread_id: int | None
     posted_at: int
     edited_at: int | None = None
+
+
+@dataclass(frozen=True)
+class Move:
+    """A post's move to another topic, finished (``outcome`` is set) or not."""
+
+    target_topic: int
+    new_message_id: int | None = None
+    outcome: str | None = None
+    thread_id: int | None = None  # the topic the original was in
 
 
 class Store:
@@ -436,6 +460,47 @@ class Store:
             (chat_id, text, topic),
         )
         return [MessageRef(*row) for row in rows]
+
+    # --- moves -----------------------------------------------------------
+
+    def move(self, chat_id: int, message_id: int) -> Move | None:
+        """The move of this (original) message, if one was ever started."""
+        row = self.db.execute(
+            "SELECT target_topic, new_message_id, outcome, thread_id FROM moves WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        ).fetchone()
+        return Move(*row) if row else None
+
+    def start_move(
+        self, chat_id: int, message_id: int, thread_id: int | None, target_topic: int, when: int
+    ) -> None:
+        """Note that a copy is about to be sent. Fails if a move of this message is on record."""
+        with self.db:
+            self.db.execute(
+                "INSERT INTO moves VALUES (?, ?, ?, ?, NULL, NULL, ?)",
+                (chat_id, message_id, thread_id, target_topic, when),
+            )
+
+    def set_move_copy(self, chat_id: int, message_id: int, new_message_id: int) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE moves SET new_message_id = ? WHERE chat_id = ? AND message_id = ?",
+                (new_message_id, chat_id, message_id),
+            )
+
+    def finish_move(self, chat_id: int, message_id: int, outcome: str) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE moves SET outcome = ? WHERE chat_id = ? AND message_id = ?", (outcome, chat_id, message_id)
+            )
+
+    def cancel_move(self, chat_id: int, message_id: int) -> None:
+        """Drop a move whose copy is not on record (it was never sent, or the caller knows it wasn't)."""
+        with self.db:
+            self.db.execute(
+                "DELETE FROM moves WHERE chat_id = ? AND message_id = ? AND new_message_id IS NULL",
+                (chat_id, message_id),
+            )
 
     # --- bot warnings ----------------------------------------------------
 

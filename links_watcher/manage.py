@@ -5,6 +5,7 @@
     links-watcher edit --batch PATH [--dry-run]
     links-watcher show MESSAGE [MESSAGE ...]
     links-watcher delete MESSAGE [MESSAGE ...]
+    links-watcher move MESSAGE [MESSAGE ...] --tier N | --topic ID [--dry-run]    (see ``move``)
     links-watcher archive MESSAGE [MESSAGE ...] [--reason TEXT]
     links-watcher unarchive LINK [LINK ...]
     links-watcher check MESSAGE [MESSAGE ...] | --all
@@ -24,12 +25,12 @@ Output follows ``post``: stdout holds results only, one line per post, tab-separ
     0  done (for find and check: whatever was found)
     1  not done: Telegram refused, a post is not known, or the configuration is wrong
     2  bad command line
-    3  edit not made: a link the new text adds was already posted
-    4  DONE at Telegram, but recording it in the database failed (edit: run the same edit again)
+    3  edit or move not made: a link the text adds (move: holds) is already in another post
+    4  DONE at Telegram, but recording it in the database failed (run the same command again)
     5  unknown: the connection failed mid-request; stdout shows what was done before it
-    6  edit not made: the new text adds a "#"-marked link in a tier topic
-    7  edit not made: the new text adds a link archived by an admin
-    8  done in the database, but Telegram refused to delete at least one post: delete it by hand
+    6  edit or move not made: a "#"-marked link for a tier topic
+    7  edit or move not made: a link archived by an admin
+    8  Telegram refused to delete at least one post (move: or to turn it into a note): delete it by hand
 
 Like ``post``, this uses only the standard library for HTTP and never loads python-telegram-bot.
 """
@@ -620,7 +621,7 @@ def cmd_find(args: argparse.Namespace, config: Mapping[str, str]) -> int:
 # --- the command line ----------------------------------------------------
 
 EXIT_CODES = (
-    "Exit codes: 0 done, 1 not done, 2 bad usage, 3/6/7 edit refused by the duplicate, design-reference or "
+    "Exit codes: 0 done, 1 not done, 2 bad usage, 3/6/7 refused by the duplicate, design-reference or "
     "archived-link check, 4 done at Telegram but not recorded, 5 unknown (connection failed), "
     "8 Telegram refused to delete a post: delete it by hand."
 )
@@ -635,6 +636,8 @@ def build_parser(command: str) -> argparse.ArgumentParser:
         "archive": "Archive posts like /archive: record their links as archived, then delete the posts.",
         "unarchive": "Make archived links free to post again, like /unarchive.",
         "check": "Confirm that posts still exist, and forget the ones deleted by hand.",
+        "move": "Move posts to another topic: send the kept text there as a new message, then delete the original "
+        "(or, if Telegram refuses, turn it into a one-line note pointing at the new message). Safe to run again.",
         "find": "Look a link or a hashtag up in the database (read-only).",
     }
     parser = argparse.ArgumentParser(
@@ -659,6 +662,29 @@ def build_parser(command: str) -> argparse.ArgumentParser:
         parser.add_argument("messages", nargs="+", metavar="MESSAGE", help=MESSAGE_HELP)
         if command == "archive":
             parser.add_argument("--reason", default="", metavar="TEXT", help="why, shown when the link is posted again")
+    elif command == "move":
+        parser.add_argument("messages", nargs="+", metavar="MESSAGE", help=MESSAGE_HELP)
+        parser.add_argument(
+            "--tier", type=int, choices=post.TIERS, help="move to this tier's topic (looked up in TIER_TOPICS)"
+        )
+        parser.add_argument("--topic", type=int, metavar="ID", help="move to this forum topic id; overrides --tier")
+        parser.add_argument("--dry-run", action="store_true", help="check and say what would happen; change nothing")
+        parser.add_argument(
+            "--allow-duplicate", action="store_true", help="move even if another post holds one of its links"
+        )
+        parser.add_argument(
+            "--allow-design-reference", action="store_true", help="move a link ending in # into a tier topic"
+        )
+        parser.add_argument("--allow-archived", action="store_true", help="move even if a link was archived since")
+        settle = parser.add_mutually_exclusive_group()
+        settle.add_argument(
+            "--copy-at",
+            metavar="COPY",
+            help="after a run that stopped while sending the copy: the copy is in the topic, this is it (id or link)",
+        )
+        settle.add_argument(
+            "--resend", action="store_true", help="after such a run: the copy is not in the topic, send it"
+        )
     elif command == "unarchive":
         parser.add_argument("links", nargs="+", metavar="LINK", help="an archived link, in any spelling")
     elif command == "check":
@@ -672,7 +698,14 @@ def build_parser(command: str) -> argparse.ArgumentParser:
     return parser
 
 
+def cmd_move(args: argparse.Namespace, config: Mapping[str, str]) -> int:
+    from .move import run  # imported here: move builds on this module
+
+    return run(args, config)
+
+
 RUN = {
+    "move": cmd_move,
     "edit": cmd_edit,
     "show": cmd_show,
     "delete": cmd_delete,
@@ -692,6 +725,8 @@ def main(command: str, argv: list[str]) -> int:
             parser.error("--batch takes each message and text from the batch, not from the command line")
         if args.batch is None and (args.message is None or args.text_file is None):
             parser.error("MESSAGE and --text-file are required (or --batch)")
+    if command == "move" and args.tier is None and args.topic is None:
+        parser.error("one of --tier or --topic is required")
     if command == "check" and bool(args.messages) == args.all:
         parser.error("name the posts to check, or pass --all")
     try:
