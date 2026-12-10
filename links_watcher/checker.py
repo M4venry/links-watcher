@@ -446,8 +446,13 @@ async def sweep_all(
     lock: asyncio.Lock | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     forum: bool = False,
+    skip_general: bool = False,
 ) -> tuple[int, int]:
     """Confirm every stored post in a chat still exists; forget the deleted ones.
+
+    ``skip_general``: in a forum, leave the posts of the General topic unchecked. Telegram limits
+    the existence checks to about 20 a minute, so what isn't checked is time saved; General's links
+    are never compared with the topics', and /general_repeated_links verifies them when it is used.
 
     Returns (checked, forgotten). Unlike ``recheck`` this looks at *all* posts, not just warned ones,
     which is what a rebuilt database needs. The lock is taken one message at a time so new messages
@@ -458,7 +463,7 @@ async def sweep_all(
     """
     checker = Checker(store, responder, chat_id, username, forum=forum)
     guard = lock or contextlib.nullcontext()
-    message_ids = store.all_message_ids(chat_id)
+    message_ids = store.all_message_ids(chat_id, topics_only=forum and skip_general)
     for done, message_id in enumerate(message_ids, 1):
         if pause:
             await asyncio.sleep(pause)

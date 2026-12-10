@@ -180,6 +180,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 SCANNING_TEXT = "Scanning..."
 SCAN_FAILED_TEXT = "Scan failed, please try again."
 SCAN_CANCELLED_TEXT = "Scan cancelled."
+GENERAL_SKIPPED_TEXT = "Skipped: {} posts in General (use /general_repeated_links to check those)"
 # How often the "Scanning..." message is refreshed; a full scan can take many minutes.
 SCAN_TICK = 10.0
 
@@ -349,7 +350,11 @@ async def on_hashtag_channel_links(update: Update, context: ContextTypes.DEFAULT
 
 
 async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/scan_everything: rebuild from the chat exports, then verify every stored post still exists.
+    """/scan_everything: rebuild from the chat exports, then verify every stored topic post still exists.
+
+    The posts of General are not verified: the existence checks are what makes a scan slow, and
+    General's links are compared with nothing but each other (by /general_repeated_links, which
+    verifies them itself).
 
     Sent again while a full scan of the same chat is running, it cancels that one and starts over
     from the beginning. (The handler is registered with ``block=False``, so it runs as a task of
@@ -391,14 +396,18 @@ async def _scan_everything(message: Message, context: ContextTypes.DEFAULT_TYPE)
         checked, forgotten = await sweep_all(
             store, responder, chat.id, chat.username,
             pause=FULL_SCAN_PAUSE, lock=lock, on_progress=progress, forum=bool(chat.is_forum),
+            skip_general=True,
         )
         links, tags = store.stats(chat.id)
         posts = len(store.all_message_ids(chat.id))
+        # In a group with topics, General is left out: that is what keeps the scan short.
+        skipped = posts - len(store.all_message_ids(chat.id, topics_only=True)) if chat.is_forum else 0
         return [
             "Full scan done.\n\n"
             f"Exports re-read: {files} ({restored} posts restored)\n"
             f"Posts checked: {checked}; deleted posts forgotten: {forgotten}\n"
-            f"Now tracking: {posts} posts, {links} distinct links, {tags} hashtags."
+            + (GENERAL_SKIPPED_TEXT.format(skipped) + "\n" if chat.is_forum else "")
+            + f"Now tracking: {posts} posts, {links} distinct links, {tags} hashtags."
         ]
 
     await run_scan(responder, chat.id, scan, detail=progress.text)
@@ -414,7 +423,8 @@ COMMANDS = [
     ),
     (
         "scan_everything",
-        "Rebuild from the chat exports and check every stored post still exists; sent again, it starts over",
+        "Rebuild from the chat exports and check that every post in the topics still exists "
+        "(General is skipped); sent again, it starts over",
     ),
     ("hashtags", "List every hashtag used in the topics, with how many posts use it"),
     ("hashtag_links", "List every hashtag with the web links posted under it"),

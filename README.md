@@ -23,7 +23,7 @@ The bot fills in Telegram's `/` command menu on startup, so no BotFather setup i
 | `/help` | List the commands. |
 | `/repeated_links` | List every link currently posted more than once in the topics, with a link to each copy. |
 | `/general_repeated_links` | Same, but only among the posts of the General topic. |
-| `/scan_everything` | Re-read all chat exports, then check every stored post still exists and forget deleted ones. Sent again while it runs, it cancels that scan and starts over. |
+| `/scan_everything` | Re-read all chat exports, then check every stored post in the topics still exists and forget deleted ones (General is skipped). Sent again while it runs, it cancels that scan and starts over. |
 | `/hashtags` | List all hashtags used, alphabetically, with post counts. |
 | `/hashtag_links` | List each hashtag with the actual web links posted under it. |
 | `/hashtag_channel_links` | Same, with links to the Telegram posts instead. |
@@ -39,6 +39,15 @@ posts were checked and the elapsed time (`Scanning... 120/340 posts checked · 2
 scan never looks stuck; when it ends the same message becomes the result, or
 `Scan failed, please try again.` if it raised. Start and end are logged too
 (`Scan of chat ... started/done in ...`).
+
+**`/scan_everything` skips General.** Telegram limits how often a bot may check that a post
+exists (about 20 checks a minute, with long forced waits above that), so the checks are what
+makes a full scan slow. It therefore verifies only the posts in topics. General's posts are
+left as they are: their links are compared with nothing but each other, and
+`/general_repeated_links` verifies them whenever it is used. The result says how many posts
+were skipped (`Skipped: 57 posts in General ...`). The export re-read still covers General, and
+a group without topics has no General, so everything in it is checked. The one-off scan of a
+fresh database at startup and `links-watcher check --all` still check every post.
 
 **Sending `/scan_everything` again while one is running restarts it.** The running scan is
 cancelled: it stops checking posts, its progress message becomes `Scan cancelled.` and it posts
@@ -413,7 +422,7 @@ The Bot API can't fetch history, but the bot learns older messages from chat exp
 3. Restart the bot: on startup it imports every `archive/**/result.json` it hasn't seen
    (tracked by content hash; live-seen messages are never overwritten). On a fresh database
    it then background-scans for posts deleted since the export. `/scan_everything` repeats
-   both steps on demand.
+   both steps on demand (its scan leaves General out).
 
 `archive/` is git-ignored but included in the Docker image, so deploys ship it privately.
 

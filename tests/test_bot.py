@@ -1777,7 +1777,11 @@ def test_scan_everything_reimports_then_sweeps(store, monkeypatch, tmp_path):
         calls.append(("import", str(directory), force))
         return 2
 
-    async def fake_sweep(store, responder, chat_id, username, *, pause=0.0, lock=None, on_progress=None, forum=False):
+    async def fake_sweep(
+        store, responder, chat_id, username, *, pause=0.0, lock=None, on_progress=None, forum=False,
+        skip_general=False,
+    ):
+        assert skip_general  # /scan_everything leaves General out
         calls.append(("sweep", chat_id, pause, lock is not None, forum))
         if on_progress is not None:
             on_progress(94, 94)
@@ -2117,10 +2121,10 @@ def scans(store, monkeypatch, tmp_path):
         env.bot.replies.append(text)
         return SimpleNamespace(message_id=env.bot.next_id)
 
-    def start():
+    def start(forum=True):
         message = SimpleNamespace(
             message_id=500, text="/scan_everything", reply_text=reply_text,
-            chat=Chat(id=CHAT_ID, type=Chat.SUPERGROUP, title="g", is_forum=True),
+            chat=Chat(id=CHAT_ID, type=Chat.SUPERGROUP, title="g", is_forum=forum),
         )
         update = SimpleNamespace(effective_message=message)
         return asyncio.create_task(bot_module.on_scan_everything(update, env.context))
@@ -2243,3 +2247,40 @@ def test_scan_everything_does_not_block_the_bot_while_it_runs(store):
     }
     assert blocking.pop("scan_everything") is False  # or a second /scan_everything would wait for the first
     assert all(blocking.values())
+
+
+def test_scan_everything_skips_general_and_says_so(scans, store):
+    store.save_message(CHAT_ID, 20, None, {"example.com/20": "example.com/20"}, [], 1)  # in General
+    store.save_message(CHAT_ID, 21, 1, {}, ["#chat"], 1)  # General again, stored with its topic id
+    scans.bot.gone.add(20)  # deleted, but nothing looks: its link is compared with nothing anyway
+
+    async def go():
+        await scans.start()
+
+    asyncio.run(go())
+    assert scans.bot.checks == [10, 11, 12]  # only the posts in topics cost an existence check
+    result = scans.bot.edits[-1][1]
+    assert "Posts checked: 3; deleted posts forgotten: 0" in result
+    assert "Skipped: 2 posts in General (use /general_repeated_links to check those)" in result
+    assert "Now tracking: 5 posts" in result and store.has_message(CHAT_ID, 20)
+
+
+def test_scan_everything_checks_everything_in_a_group_without_topics(scans, store):
+    store.save_message(CHAT_ID, 20, None, {"example.com/20": "example.com/20"}, [], 1)
+
+    async def go():
+        await scans.start(forum=False)
+
+    asyncio.run(go())
+    assert scans.bot.checks == [10, 11, 12, 20]  # no topics, so no General to leave out
+    assert "Skipped" not in scans.bot.edits[-1][1]
+
+
+def test_sweep_all_checks_general_unless_told_to_skip_it(store, tg):
+    store.save_message(CHAT_ID, 10, 101, {"a.com": "a.com"}, [], 1)
+    store.save_message(CHAT_ID, 20, None, {"b.com": "b.com"}, [], 1)
+    # The startup scan of a fresh database (and anything else that doesn't ask) still checks all.
+    assert asyncio.run(sweep_all(store, tg.responder(0), CHAT_ID, None, forum=True)) == (2, 0)
+    tg.checks.clear()
+    assert asyncio.run(sweep_all(store, tg.responder(0), CHAT_ID, None, forum=True, skip_general=True)) == (1, 0)
+    assert tg.checks == [10]

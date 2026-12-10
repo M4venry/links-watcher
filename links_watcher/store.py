@@ -168,11 +168,15 @@ class Store:
 
     # --- lookups ---------------------------------------------------------
 
-    def all_message_ids(self, chat_id: int) -> list[int]:
-        """Every message with a link or a hashtag, oldest first."""
+    def all_message_ids(self, chat_id: int, *, topics_only: bool = False) -> list[int]:
+        """Every message with a link or a hashtag, oldest first.
+
+        ``topics_only`` leaves out a forum's General topic.
+        """
+        scope = self._scope("topics" if topics_only else None)
         rows = self.db.execute(
-            f"SELECT message_id FROM links WHERE chat_id = ?{self._scope()} UNION "
-            f"SELECT message_id FROM hashtags WHERE chat_id = ?{self._scope()} ORDER BY message_id",
+            f"SELECT message_id FROM links WHERE chat_id = ?{scope} UNION "
+            f"SELECT message_id FROM hashtags WHERE chat_id = ?{scope} ORDER BY message_id",
             (chat_id, chat_id),
         )
         return [row[0] for row in rows]
