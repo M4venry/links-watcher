@@ -70,6 +70,7 @@ pip/venv workflow works too.
    | `ALLOWED_CHAT_IDS` | Comma-separated chat ids the bot reacts to. Leave empty on the first run, read the id from the logs, then fill it in — otherwise the bot works in *any* group it's added to. |
    | `DB_PATH` | Where the SQLite database lives (default `data/links_watcher.db`). |
    | `RECHECK_MINUTES`, `RECHECK_DAYS` | Background re-check for deleted messages behind warnings (0 = off). |
+   | `TIER_TOPICS` | Only for [`links-watcher post`](#posting-as-the-bot-links-watcher-post): the forum topic id of each tier, e.g. `1=101,2=102,3=103`. |
 
 4. Run:
 
@@ -86,6 +87,65 @@ pip/venv workflow works too.
 
 There is also `links-watcher-import archive/` to import chat exports manually
 (`--force` re-reads already-imported ones).
+
+## Posting as the bot (`links-watcher post`)
+
+Another program can publish a message into a topic with the bot's own token:
+
+```bash
+links-watcher post --tier {1,2,3} --text-file PATH [--dry-run] [--allow-duplicate]
+links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads the text from stdin
+```
+
+- The chat is the one in `ALLOWED_CHAT_IDS` (it must hold exactly one id). `--tier N` is looked
+  up in `TIER_TOPICS`; `--topic ID` overrides it and needs no `TIER_TOPICS`.
+- The text is sent as-is: plain text (no Markdown/HTML), link previews off, UTF-8. More than
+  4096 characters is an error; it is never split.
+- **Before sending**, the links in the text are compared with the database, by the same rules as
+  everywhere else. If one is already stored, nothing is sent, the earlier posts are listed and the
+  exit code is 3. `--allow-duplicate` posts anyway. Hashtags no topic has used yet are listed too.
+- **After sending**, the message is stored exactly as if the bot had seen it arrive (bots never
+  receive their own messages), so the listing commands and later repeated-link warnings include it.
+- `--dry-run` does all the checks against the database but sends and stores nothing.
+
+**Output.** stdout holds one line, and only when a message was sent: its link,
+`https://t.me/c/<chat>/<topic>/<message>`. Everything else goes to stderr, prefixed `post:`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Sent and stored (or a clean `--dry-run`). |
+| 1 | Not sent: Telegram refused it, or the configuration is wrong. |
+| 2 | Not sent: bad command line. |
+| 3 | Not sent: a link in the text was already posted. |
+| 4 | **Sent**, but storing it failed. The link is still printed; don't send it again. |
+| 5 | Unknown: the connection failed mid-request, so the message may or may not be there. Check the topic before retrying. |
+
+A rate limit (HTTP 429) is waited out and retried; nothing else is retried, so one run never
+posts twice.
+
+**Locally** (reads the environment, plus a `.env` in the current folder for whatever isn't set):
+
+```bash
+uv run links-watcher post --tier 1 --text-file message.txt --dry-run
+```
+
+This uses the *local* database (`DB_PATH`). A message really posted from here is stored there
+and not in the deployed bot's database, so the live bot won't know about it. Post for real on
+the machine the bot runs on.
+
+**On Fly** the command runs next to the bot, against the live database. Pipe the text in:
+
+```bash
+fly ssh console -a links-watcher -C "links-watcher post --tier 1 --text-file - --dry-run" < message.txt
+fly ssh console -a links-watcher -C "links-watcher post --tier 1 --text-file -" < message.txt
+```
+
+- `TIER_TOPICS` has to exist there: `fly secrets set TIER_TOPICS=1=101,2=102,3=103` (with your
+  real topic ids; this restarts the bot). Without it, use `--topic ID`.
+- `fly ssh console` turns every failure into its own exit code 1. The real code is in its last
+  stderr line (`Error: ssh shell: Process exited with status 3`), after the `post: error: ...`
+  line. stdout stays clean: on success it is the link line and nothing else.
+- The image must contain this command, i.e. be deployed from a version that has it.
 
 ## Old messages (`archive/`)
 

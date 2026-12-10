@@ -1,0 +1,506 @@
+"""`links-watcher post`: everything runs against a temp database and a fake HTTP layer (no network)."""
+
+import asyncio
+import io
+import json
+import sqlite3
+from urllib.error import HTTPError, URLError
+
+import pytest
+
+from links_watcher import cli, post
+from links_watcher.checker import REPEATED_TEXT, Incoming, handle
+from links_watcher.normalize import normalize_url
+from links_watcher.store import MessageRef, Store
+
+CHAT_ID = -1001234567890
+LINK = "https://t.me/c/1234567890"
+TOKEN = "123456:TEST-token_do-not-print"
+TOPICS = {1: 101, 2: 102, 3: 103}
+
+
+def utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
+def tg_message(message_id, text, topic=TOPICS[1], entities=()):
+    """What sendMessage returns: ``entities`` are (type, substring) pairs found in ``text``."""
+    message = {
+        "message_id": message_id,
+        "date": 1_800_000_000,
+        "chat": {"id": CHAT_ID, "type": "supergroup", "title": "g", "is_forum": True},
+        "text": text,
+        "entities": [
+            {"type": kind, "offset": utf16_len(text[: text.index(chunk)]), "length": utf16_len(chunk)}
+            for kind, chunk in entities
+        ],
+    }
+    if topic is not None:
+        message.update(message_thread_id=topic, is_topic_message=True)
+    return message
+
+
+def ok(message):
+    return 200, {"ok": True, "result": message}
+
+
+def flood(retry_after):
+    return 429, {
+        "ok": False,
+        "error_code": 429,
+        "description": f"Too Many Requests: retry after {retry_after}",
+        "parameters": {"retry_after": retry_after},
+    }
+
+
+class FakeResponse:
+    def __init__(self, status, body):
+        self.status, self.body = status, body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.body
+
+
+class FakeTelegram:
+    """Stands in for urlopen: answers from a script and keeps every request it was sent."""
+
+    def __init__(self):
+        self.script: list = []  # (status, json) pairs, or exceptions to raise
+        self.requests: list[dict] = []
+        self.urls: list[str] = []
+        self.sleeps: list[float] = []
+
+    def urlopen(self, request, timeout=None):
+        assert timeout, "a request without a timeout could hang the caller forever"
+        self.urls.append(request.full_url)
+        self.requests.append(json.loads(request.data))
+        assert self.script, "unexpected Telegram call"
+        answer = self.script.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        status, body = answer
+        raw = json.dumps(body).encode()
+        if status >= 400:  # urllib raises for these, with the body readable from the error
+            raise HTTPError(request.full_url, status, "error", {}, io.BytesIO(raw))
+        return FakeResponse(status, raw)
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    path = tmp_path / "data" / "links_watcher.db"
+    Store(str(path)).close()
+    return str(path)
+
+
+@pytest.fixture
+def store(db_path):
+    s = Store(db_path)
+    yield s
+    s.close()
+
+
+@pytest.fixture(autouse=True)
+def tg(monkeypatch, tmp_path, db_path):
+    """Every test gets the fake HTTP layer, a clean environment and an empty working folder."""
+    fake = FakeTelegram()
+    monkeypatch.setattr(post, "urlopen", fake.urlopen)
+    monkeypatch.setattr(post.time, "sleep", fake.sleeps.append)
+    monkeypatch.chdir(tmp_path)  # no stray .env
+    monkeypatch.setenv("BOT_TOKEN", TOKEN)
+    monkeypatch.setenv("ALLOWED_CHAT_IDS", str(CHAT_ID))
+    monkeypatch.setenv("TIER_TOPICS", ",".join(f"{tier}={topic}" for tier, topic in TOPICS.items()))
+    monkeypatch.setenv("DB_PATH", db_path)
+    return fake
+
+
+@pytest.fixture
+def run(tmp_path, capsys):
+    """run(text, *args) -> (exit code, stdout, stderr). The token must never show up in either."""
+
+    def _run(text, *args, tier="1"):
+        path = tmp_path / "text.txt"
+        path.write_text(text, encoding="utf-8")
+        where = [] if tier is None else ["--tier", tier]
+        code = post.main([*where, "--text-file", str(path), *args])
+        out, err = capsys.readouterr()
+        assert TOKEN not in out + err
+        return code, out, err
+
+    return _run
+
+
+# --- configuration -------------------------------------------------------
+
+
+def test_parse_tier_topics():
+    assert post.parse_tier_topics("1=17, 2=9,3=24") == {1: 17, 2: 9, 3: 24}
+    assert post.parse_tier_topics("") == {}
+
+
+@pytest.mark.parametrize("raw", ["1:17", "1=", "x=5", "1=abc", "4=17", "17"])
+def test_parse_tier_topics_rejects_bad_entries(raw):
+    with pytest.raises(post.PostError):
+        post.parse_tier_topics(raw)
+
+
+def test_single_chat_id():
+    assert post.single_chat_id(f" {CHAT_ID} ,") == CHAT_ID
+    for raw in ("", f"{CHAT_ID},-1009", "abc"):
+        with pytest.raises(post.PostError):
+            post.single_chat_id(raw)
+
+
+def test_read_env_file(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text(
+        "# comment\n\nBOT_TOKEN=1:abc\nexport ALLOWED_CHAT_IDS='-1001'\n"
+        'DB_PATH="data/my db.db"\nTIER_TOPICS=1=17,2=9  # tiers\nnot a pair\n'
+    )
+    assert post.read_env_file(path) == {
+        "BOT_TOKEN": "1:abc",
+        "ALLOWED_CHAT_IDS": "-1001",
+        "DB_PATH": "data/my db.db",
+        "TIER_TOPICS": "1=17,2=9",
+    }
+    assert post.read_env_file(tmp_path / "missing") == {}
+
+
+def test_environment_wins_over_env_file(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("BOT_TOKEN=1:file\nTIER_TOPICS=1=5\n")
+    assert post.load_config({"BOT_TOKEN": "1:env"}, path) == {"BOT_TOKEN": "1:env", "TIER_TOPICS": "1=5"}
+
+
+def test_env_file_in_the_working_folder_is_used(run, tg, monkeypatch, tmp_path, db_path):
+    for name in ("BOT_TOKEN", "ALLOWED_CHAT_IDS", "TIER_TOPICS", "DB_PATH"):
+        monkeypatch.delenv(name)
+    (tmp_path / ".env").write_text(
+        f"BOT_TOKEN={TOKEN}\nALLOWED_CHAT_IDS={CHAT_ID}\nTIER_TOPICS=2=55\nDB_PATH={db_path}\n"
+    )
+    tg.script.append(ok(tg_message(7, "hello", topic=55)))
+    code, out, _ = run("hello", tier="2")
+    assert code == 0 and out == f"{LINK}/55/7\n"
+    assert tg.requests[0]["message_thread_id"] == 55
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("BOT_TOKEN", ""),
+        ("BOT_TOKEN", "not a token"),
+        ("ALLOWED_CHAT_IDS", ""),
+        ("ALLOWED_CHAT_IDS", f"{CHAT_ID},-1009876543210"),
+        ("TIER_TOPICS", ""),
+        ("TIER_TOPICS", "2=102,3=103"),
+        ("TIER_TOPICS", "1=one"),
+    ],
+)
+def test_bad_configuration_sends_nothing(run, tg, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    code, out, err = run("hello https://example.com/a")
+    assert code == 1 and out == "" and name in err
+    assert tg.requests == []
+
+
+def test_missing_database_is_an_error_and_is_not_created(run, tg, monkeypatch, tmp_path):
+    missing = tmp_path / "elsewhere" / "links_watcher.db"
+    monkeypatch.setenv("DB_PATH", str(missing))
+    code, out, err = run("hello")
+    assert code == 1 and out == "" and "no database" in err
+    assert not missing.exists() and tg.requests == []
+
+
+def test_tier_or_topic_is_required(run):
+    with pytest.raises(SystemExit) as exit_info:
+        run("hello", tier=None)
+    assert exit_info.value.code == 2
+
+
+def test_unknown_tier_is_a_usage_error(run):
+    with pytest.raises(SystemExit) as exit_info:
+        run("hello", tier="4")
+    assert exit_info.value.code == 2
+
+
+# --- extraction ----------------------------------------------------------
+
+
+def test_extract_from_text():
+    text = (
+        "Read https://example.com/a?x=1#frag, then www.site.org/b. Also bare.io/path "
+        "and (see https://en.wikipedia.org/wiki/Foo_(bar)). Mail me@host.com #Tag #два #123 a#no"
+    )
+    urls, tags = post.extract_from_text(text)
+    assert urls == [
+        "https://example.com/a?x=1#frag",
+        "www.site.org/b",
+        "bare.io/path",
+        "https://en.wikipedia.org/wiki/Foo_(bar)",
+    ]
+    assert tags == ["#Tag", "#два"]
+
+
+def test_extract_from_message_uses_utf16_offsets():
+    text = "🎉 héllo example.com/a and #Tag 👍 https://x.com/b"
+    message = tg_message(1, text, entities=[("url", "example.com/a"), ("hashtag", "#Tag"), ("url", "https://x.com/b")])
+    message["entities"].append({"type": "text_link", "offset": 0, "length": 2, "url": "https://hidden.com/c"})
+    assert post.extract_from_message(message) == (
+        ["https://hidden.com/c", "example.com/a", "https://x.com/b"],
+        ["#Tag"],
+    )
+
+
+# --- dry run -------------------------------------------------------------
+
+
+def test_dry_run_sends_and_records_nothing(run, tg, store):
+    code, out, err = run("New https://example.com/a #first", "--dry-run")
+    assert code == 0 and out == ""
+    assert "dry run" in err and "topic 101" in err and "new hashtags: #first" in err
+    assert tg.requests == []
+    assert store.is_empty()
+
+
+def test_dry_run_still_refuses_a_duplicate(run, tg, store):
+    store.save_message(CHAT_ID, 10, 7, {"example.com/a": "https://example.com/a"}, [], 1)
+    code, out, err = run("again http://www.example.com/a/", "--dry-run")
+    assert code == 3 and out == ""
+    assert f"{LINK}/7/10" in err
+    assert tg.requests == []
+
+
+# --- sending -------------------------------------------------------------
+
+
+def test_send_posts_plain_text_into_the_tier_topic_and_prints_the_link(run, tg, store):
+    text = "Look: https://example.com/a #News"
+    tg.script.append(ok(tg_message(555, text, entities=[("url", "https://example.com/a"), ("hashtag", "#News")])))
+    code, out, err = run(text + "\n")
+    assert code == 0
+    assert out == f"{LINK}/101/555\n"  # exactly one line, for the caller to capture
+    assert tg.urls == [f"https://api.telegram.org/bot{TOKEN}/sendMessage"]
+    assert tg.requests == [
+        {
+            "chat_id": CHAT_ID,
+            "text": text,
+            "message_thread_id": 101,
+            "link_preview_options": {"is_disabled": True},
+        }
+    ]  # in particular: no parse_mode
+
+
+def test_sent_message_is_recorded_as_if_the_bot_had_seen_it(run, tg, store):
+    text = "Look: https://example.com/a #News"
+    tg.script.append(ok(tg_message(555, text, entities=[("url", "https://example.com/a"), ("hashtag", "#News")])))
+    assert run(text)[0] == 0
+    assert store.message_links(CHAT_ID, 555) == ["example.com/a"]
+    assert store.message_hashtags(CHAT_ID, 555) == ["#news"]
+    assert store.all_hashtags(CHAT_ID, topics_only=True) == [("#news", [MessageRef(555, 101)])]
+    row = store.db.execute("SELECT raw_url, thread_id, created_at FROM links").fetchone()
+    assert row == ("https://example.com/a", 101, 1_800_000_000)
+
+    # A person reposting that link later gets the bot's usual warning, pointing at our message.
+    replies = []
+
+    class Responder:
+        async def message_exists(self, chat_id, message_id):
+            return True
+
+        async def reply(self, text):
+            replies.append(text)
+            return 9000
+
+    later = Incoming(CHAT_ID, None, 600, 7, 1_800_000_100, urls=["example.com/a/"], hashtags=["#news"], forum=True)
+    asyncio.run(handle(store, Responder(), later))
+    assert replies == [f"{REPEATED_TEXT}\n{LINK}/101/555"]  # and #news is no longer a new hashtag
+
+
+def test_recording_follows_telegrams_entities_not_the_local_guess(run, tg, store):
+    # Telegram linked nothing here (and "file.txt" was only our regex's guess).
+    tg.script.append(ok(tg_message(556, "see file.txt")))
+    assert run("see file.txt")[0] == 0
+    assert not store.has_message(CHAT_ID, 556)
+
+
+def test_topic_overrides_the_tier_and_needs_no_tier_topics(run, tg, monkeypatch):
+    monkeypatch.delenv("TIER_TOPICS")
+    tg.script.append(ok(tg_message(8, "hi", topic=42)))
+    code, out, _ = run("hi", "--topic", "42")
+    assert code == 0 and out == f"{LINK}/42/8\n"
+    assert tg.requests[0]["message_thread_id"] == 42
+
+    tg.script.append(ok(tg_message(9, "hi", topic=43)))
+    assert run("hi", "--topic", "43", tier=None)[1] == f"{LINK}/43/9\n"
+
+
+def test_general_topic_is_sent_without_a_thread_id(run, tg, store):
+    tg.script.append(ok(tg_message(9, "hi #tag", topic=None, entities=[("hashtag", "#tag")])))
+    code, out, _ = run("hi #tag", "--topic", "1", tier=None)
+    assert code == 0 and out == f"{LINK}/9\n"
+    assert "message_thread_id" not in tg.requests[0]
+    assert store.all_hashtags(CHAT_ID, topics_only=True) == []  # General tags don't count, as for the bot
+
+
+def test_text_from_stdin(tg, monkeypatch, capsys):
+    stdin = io.TextIOWrapper(io.BytesIO("héllo 🎉 stdin\n".encode()), encoding="ascii")  # locale must not matter
+    monkeypatch.setattr(post.sys, "stdin", stdin)
+    tg.script.append(ok(tg_message(12, "héllo 🎉 stdin", topic=103)))
+    assert post.main(["--tier", "3", "--text-file", "-"]) == 0
+    assert capsys.readouterr().out == f"{LINK}/103/12\n"
+    assert tg.requests[0]["text"] == "héllo 🎉 stdin" and tg.requests[0]["message_thread_id"] == 103
+
+
+# --- duplicates and hashtags ---------------------------------------------
+
+
+def test_duplicate_link_is_refused_with_the_earlier_posts(run, tg, store):
+    store.save_message(CHAT_ID, 10, 7, {"example.com/a": "https://example.com/a"}, [], 1)
+    store.save_message(CHAT_ID, 20, None, {"example.com/a": "example.com/a"}, [], 2)
+    code, out, err = run("fresh https://new.com/x and old https://www.example.com/a/?utm=1")
+    assert code == 3 and out == ""
+    assert f"{LINK}/7/10" in err and f"{LINK}/20" in err
+    assert "new.com" not in err.split("links:")[0]  # only the repeated link is reported
+    assert tg.requests == []
+    assert not store.has_message(CHAT_ID, 21)
+
+
+def test_allow_duplicate_sends_anyway(run, tg, store):
+    store.save_message(CHAT_ID, 10, 7, {"example.com/a": "https://example.com/a"}, [], 1)
+    text = "again https://example.com/a"
+    tg.script.append(ok(tg_message(30, text, entities=[("url", "https://example.com/a")])))
+    code, out, err = run(text, "--allow-duplicate")
+    assert code == 0 and out == f"{LINK}/101/30\n"
+    assert f"{LINK}/7/10" in err  # still reported
+    assert [(raw, [r.message_id for r in refs]) for raw, refs in store.repeated_links(CHAT_ID)] == [
+        ("https://example.com/a", [10, 30])
+    ]
+
+
+def test_new_and_known_hashtags_are_reported(run, tg, store):
+    store.save_message(CHAT_ID, 10, 7, {}, ["#known"], 1)
+    store.save_message(CHAT_ID, 11, None, {}, ["#general"], 1)  # used in General only: still new
+    _, _, err = run("#Known #General #Brand_New", "--dry-run")
+    assert "hashtags: #known #general #brand_new" in err
+    assert "new hashtags: #general #brand_new" in err
+
+
+def test_repeat_only_telegram_noticed_is_flagged_after_sending(run, tg, store):
+    store.save_message(CHAT_ID, 10, 7, {normalize_url("пример.example/a"): "пример.example/a"}, [], 1)
+    text = "see пример.example/a"  # our regex does not link bare non-ASCII domains, Telegram does
+    tg.script.append(ok(tg_message(31, text, entities=[("url", "пример.example/a")])))
+    code, out, err = run(text)
+    assert code == 0 and out == f"{LINK}/101/31\n"
+    assert "repeats a link not spotted before sending" in err
+
+
+# --- limits and failures -------------------------------------------------
+
+
+def test_text_length_limit_is_4096_utf16_units(run, tg):
+    tg.script.append(ok(tg_message(1, "x" * 4096)))
+    assert run("x" * 4096)[0] == 0
+    code, out, err = run("x" * 4097)
+    assert code == 1 and out == "" and "4097" in err and "4096" in err
+    code, _, err = run("🎉" * 2049)  # 2 UTF-16 units each
+    assert code == 1 and "4098" in err
+    assert len(tg.requests) == 1
+
+
+def test_empty_text_is_an_error(run, tg):
+    code, out, err = run(" \n\n")
+    assert code == 1 and out == "" and "empty" in err
+    assert tg.requests == []
+
+
+def test_rate_limit_is_waited_out(run, tg, store):
+    tg.script += [flood(7), flood(2), ok(tg_message(40, "hi https://example.com/a", entities=[("url", "https://example.com/a")]))]
+    code, out, err = run("hi https://example.com/a")
+    assert code == 0 and out == f"{LINK}/101/40\n"
+    assert tg.sleeps == [8, 3]  # retry_after, plus a second of margin
+    assert len(tg.requests) == 3 and "rate limited" in err
+    assert store.message_links(CHAT_ID, 40) == ["example.com/a"]
+
+
+def test_rate_limit_gives_up_eventually(run, tg, store):
+    tg.script += [flood(1)] * post.MAX_ATTEMPTS
+    code, out, err = run("hi https://example.com/a")
+    assert code == 1 and out == "" and "not sent" in err
+    assert len(tg.requests) == post.MAX_ATTEMPTS and store.is_empty()
+
+
+def test_very_long_flood_wait_is_reported_not_slept(run, tg):
+    tg.script.append(flood(post.MAX_RETRY_WAIT + 1))
+    code, _, err = run("hi")
+    assert code == 1 and "retry after" in err and tg.sleeps == []
+
+
+def test_telegram_refusal_is_not_sent_and_not_recorded(run, tg, store):
+    tg.script.append((400, {"ok": False, "error_code": 400, "description": "Bad Request: message thread not found"}))
+    code, out, err = run("hi https://example.com/a")
+    assert code == 1 and out == ""
+    assert "message thread not found" in err
+    assert store.is_empty()
+
+
+def test_connection_failure_is_not_retried_and_hides_the_token(run, tg, store):
+    tg.script.append(URLError(f"timed out talking to https://api.telegram.org/bot{TOKEN}/sendMessage"))
+    code, out, err = run("hi https://example.com/a")
+    assert code == 5 and out == ""
+    assert "may or may not" in err and "<token>" in err
+    assert len(tg.requests) == 1  # a retry could post the message twice
+    assert store.is_empty()
+
+
+def test_server_error_leaves_the_outcome_unknown(run, tg):
+    tg.script.append((502, {}))
+    code, out, err = run("hi")
+    assert code == 5 and out == "" and "may or may not" in err
+    assert len(tg.requests) == 1
+
+
+def test_sent_but_not_recorded_still_prints_the_link(run, tg, monkeypatch):
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(Store, "save_message", broken)
+    text = "hi https://example.com/a"
+    tg.script.append(ok(tg_message(77, text, entities=[("url", "https://example.com/a")])))
+    code, out, err = run(text)
+    assert code == 4
+    assert out == f"{LINK}/101/77\n"
+    assert "SENT" in err and "do not send it again" in err
+
+
+# --- the links-watcher command -------------------------------------------
+
+
+def test_cli_dispatches_post(tg, tmp_path, capsys):
+    path = tmp_path / "t.txt"
+    path.write_text("hello")
+    tg.script.append(ok(tg_message(3, "hello")))
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["post", "--tier", "1", "--text-file", str(path)])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out == f"{LINK}/101/3\n"
+
+
+def test_cli_without_arguments_runs_the_bot(monkeypatch):
+    import links_watcher.bot
+
+    started = []
+    monkeypatch.setattr(links_watcher.bot, "main", lambda: started.append(True))
+    cli.main([])
+    assert started == [True]
+
+
+def test_cli_rejects_unknown_commands(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["psot"])
+    assert exit_info.value.code == 2
+    assert "unknown command" in capsys.readouterr().err
