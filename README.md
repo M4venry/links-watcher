@@ -23,7 +23,7 @@ The bot fills in Telegram's `/` command menu on startup, so no BotFather setup i
 | `/help` | List the commands. |
 | `/repeated_links` | List every link currently posted more than once in the topics, with a link to each copy. |
 | `/general_repeated_links` | Same, but only among the posts of the General topic. |
-| `/scan_everything` | Re-read all chat exports, then check every stored post still exists and forget deleted ones. |
+| `/scan_everything` | Re-read all chat exports, then check every stored post in the topics still exists and forget deleted ones (General is skipped). Sent again while it runs, it cancels that scan and starts over. |
 | `/hashtags` | List all hashtags used, alphabetically, with post counts. |
 | `/hashtag_links` | List each hashtag with the actual web links posted under it. |
 | `/hashtag_channel_links` | Same, with links to the Telegram posts instead. |
@@ -39,6 +39,28 @@ posts were checked and the elapsed time (`Scanning... 120/340 posts checked · 2
 scan never looks stuck; when it ends the same message becomes the result, or
 `Scan failed, please try again.` if it raised. Start and end are logged too
 (`Scan of chat ... started/done in ...`).
+
+**`/scan_everything` skips General.** Telegram limits how often a bot may check that a post
+exists (about 20 checks a minute, with long forced waits above that), so the checks are what
+makes a full scan slow. It therefore verifies only the posts in topics. General's posts are
+left as they are: their links are compared with nothing but each other, and
+`/general_repeated_links` verifies them whenever it is used. The result says how many posts
+were skipped (`Skipped: 57 posts in General ...`). The export re-read still covers General, and
+a group without topics has no General, so everything in it is checked. The one-off scan of a
+fresh database at startup and `links-watcher check --all` still check every post.
+
+**Sending `/scan_everything` again while one is running restarts it.** The running scan is
+cancelled: it stops checking posts, its progress message becomes `Scan cancelled.` and it posts
+no result. Then a new scan starts from the beginning, with a new `Scanning...` message. However
+often the command is sent, one scan is left running, the latest. Nothing is left half done: a
+scan is stopped between two posts, and a deleted post it was in the middle of forgetting is
+finished first. Anyone who may use the command may restart it.
+
+A full scan runs in the background, so the bot keeps answering messages during it. The listing
+commands do not: the bot handles them one at a time, so while one of them is scanning, anything
+sent (messages, another listing command, `/scan_everything`) waits until it has finished and is
+handled then. A `/scan_everything` sent during a listing scan therefore starts after it, and
+cancels nothing.
 
 ## What is left out
 
@@ -225,9 +247,13 @@ links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads 
   archived). Like the duplicate check, this is skipped for a post into General or an ignored topic.
 - **After sending**, the message is stored exactly as if the bot had seen it arrive (bots never
   receive their own messages), so the listing commands and later repeated-link warnings include it.
+- The **text is kept** too (table `posts`), link-less messages included, so
+  [`links-watcher show`](#managing-posts-links-watcher-edit-show-delete-) can print it later. A
+  text that was already posted to the same topic is refused like a repeated link (exit code 3,
+  `--allow-duplicate`), so a command run twice by mistake does not post twice.
 - `--dry-run` does all the checks against the database but sends and stores nothing.
 
-**Output.** stdout holds one line, and only when a message was sent: its link,
+**Output.** stdout holds one line per message sent and nothing else: its link,
 `https://t.me/c/<chat>/<topic>/<message>`. Everything else goes to stderr, prefixed `post:`.
 
 | Exit code | Meaning |
@@ -235,7 +261,7 @@ links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads 
 | 0 | Sent and stored (or a clean `--dry-run`). |
 | 1 | Not sent: Telegram refused it, or the configuration is wrong. |
 | 2 | Not sent: bad command line. |
-| 3 | Not sent: a link in the text was already posted. |
+| 3 | Not sent: a link in the text, or the very same text, was already posted. |
 | 4 | **Sent**, but storing it failed. The link is still printed; don't send it again. |
 | 5 | Unknown: the connection failed mid-request, so the message may or may not be there. Check the topic before retrying. |
 | 6 | Not sent: a `#`-marked link (a design reference) in a post for a tier topic. |
@@ -243,6 +269,39 @@ links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads 
 
 A rate limit (HTTP 429) is waited out and retried; nothing else is retried, so one run never
 posts twice.
+
+### Many messages at once (`--batch`)
+
+```bash
+links-watcher post --batch PATH [--start N] [--dry-run]     # PATH "-" reads stdin
+```
+
+One process, one connection, any number of messages. The batch is a JSON array, or one JSON
+object per line:
+
+```json
+{"tier": 1, "text": "First post https://example.com/a #news"}
+{"topic": 204, "text": "Second post\nWatch out: read this first", "allow_duplicate": true}
+```
+
+Each item needs `text` and `tier` or `topic`, and may set `allow_duplicate`,
+`allow_design_reference` and `allow_archived` (the same flags on the command line hold for
+every item). Any other key is an error.
+
+1. **Every item is checked first**, exactly like a single post, and also against the items
+   before it in the batch (the same link twice, the same text twice to one topic). If any item
+   fails, each failure is listed, **nothing is sent**, and the exit code is the first failing
+   item's.
+2. Then the items are sent in order, 3 seconds apart (Telegram allows a bot about 20 messages a
+   minute in one group; a 429 is still waited out). Each message's link is printed on stdout
+   the moment it is out, so stdout always holds exactly what was sent.
+3. **The first failure stops the batch.** stderr then says which items were sent, what happened
+   to the failing one (not sent, sent but not stored, or unknown), which were never tried, and
+   the `--start N` to rerun with. `--start N` skips the items before N.
+
+A rerun does not post twice: what already went out is in the database, so running the same
+batch again without `--start` fails the checks (repeated link, or same text) and sends nothing.
+Only items that set `allow_duplicate` are not protected this way; use `--start` for those.
 
 **Locally** (reads the environment, plus a `.env` in the current folder for whatever isn't set):
 
@@ -263,10 +322,94 @@ fly ssh console -a links-watcher -C "links-watcher post --tier 1 --text-file -" 
 
 - `TIER_TOPICS` has to exist there: `fly secrets set TIER_TOPICS=1=101,2=102,3=103` (with your
   real topic ids; this restarts the bot). Without it, use `--topic ID`.
+- A batch goes the same way, in one connection:
+  `fly ssh console -a links-watcher -C "links-watcher post --batch -" < batch.jsonl`
 - `fly ssh console` turns every failure into its own exit code 1. The real code is in its last
   stderr line (`Error: ssh shell: Process exited with status 3`), after the `post: error: ...`
   line. stdout stays clean: on success it is the link line and nothing else.
 - The image must contain this command, i.e. be deployed from a version that has it.
+
+## Managing posts (`links-watcher edit`, `show`, `delete`, ...)
+
+The same program edits, deletes, archives and looks up posts. These commands run beside the live
+bot, on its database, and are run the same way as `post` (locally, or through `fly ssh console
+-C "links-watcher ..."`). Each one explains itself with `-h`.
+
+```bash
+links-watcher edit MESSAGE --text-file PATH [--dry-run] [--allow-duplicate] [--allow-design-reference] [--allow-archived]
+links-watcher edit --batch PATH [--dry-run]
+links-watcher show MESSAGE [MESSAGE ...]
+links-watcher delete MESSAGE [MESSAGE ...]
+links-watcher archive MESSAGE [MESSAGE ...] [--reason TEXT]
+links-watcher unarchive LINK [LINK ...]
+links-watcher check MESSAGE [MESSAGE ...]
+links-watcher check --all
+links-watcher find --link URL
+links-watcher find --tag TAG
+links-watcher find --tags
+```
+
+`MESSAGE` is a message id or a link to the message (`https://t.me/c/<chat>/<topic>/<id>`, as
+`post` prints it). A link into another chat is refused.
+
+- **`edit`** replaces the text of a message the bot sent. The text is treated like a new post's
+  (plain text, `Watch out:` lines in bold), and the checks of `post` apply to **what the edit
+  adds**: a link the message already held is never a reason to refuse. Telegram does not tell a
+  bot about its own edits, so the command stores the message's links and hashtags again itself,
+  keeps the new text, and updates the replies on later posts that pointed at a link the edit took
+  away. Telegram's *message is not modified* counts as done and is still stored, so an edit can
+  always be run again. `--dry-run` shows the hashtags and links added and removed. `--batch`
+  takes items of `{"message": ID or link, "text": "..."}` plus the allow flags: all are checked
+  first, then edited in order, stopping at the first failure; the same batch can simply be rerun.
+- **`show`** prints the kept text of a message, and nothing else, so it can be edited and fed
+  back to `edit`. With several messages each text follows a `--- <link>` line. Only messages
+  posted or edited through this program have one, and only since it started keeping texts.
+- **`delete`** deletes posts and reports each on stdout as `deleted`, `gone` (it was already
+  deleted) or `refused`. Deleted and gone posts are forgotten the way the bot forgets a post it
+  finds deleted: out of the database, the replies that hung on them removed, replies on later
+  copies re-pointed. **Telegram refuses to delete posts older than 48 hours** (*Message can't
+  be deleted*), even with the Delete messages right. Those stay in the database, their links
+  are listed on stderr for someone to delete by hand, and the exit code is 8. Afterwards run
+  `check` on them.
+- **`archive`** does what [`/archive`](#archiving-links-archive) does: the post's links are
+  recorded as archived (with `--reason`), the post leaves the live data, then it is deleted.
+  stdout says `archived`, or `archived-not-deleted` when Telegram refuses the deletion: the
+  links **stay archived**, and the post has to be deleted by hand (exit code 8). The post must
+  hold a stored link and must not be in an ignored topic. The post's text goes into the archive
+  record if this program posted it; for other posts only the links are known.
+- **`unarchive`** does what `/unarchive` does, for any spelling of the link, and prints
+  `unarchived`, `not-archived` or `not-a-link` for each.
+- **`check`** confirms that posts still exist, with the bot's own method (clearing a reaction,
+  invisible to people), and forgets the ones that are gone, so nobody needs `/scan_everything`
+  after deleting by hand. stdout says `exists` or `gone` for each. `--all` goes through every
+  stored post, 3 seconds apart like the bot's full scan, so it is slow. If Telegram gives no
+  clear answer the post is kept.
+- **`find`** only reads, and needs no token. `--link` finds the posts holding a link, compared
+  by the [usual rules](#how-links-are-compared); `--tag` the posts using a hashtag; `--tags`
+  lists every hashtag used in the topics with its post count. Each post is one line: its link,
+  `topic=<id>` (or `general`), `tags=...`, and a state: `live`, `live+archived-link` (a live
+  post holding a link that is archived now), or `archived:<date>` for the archived post of a
+  link. Ignored topics are left out, as everywhere.
+
+**Output.** As for `post`: stdout holds only results, one line per post, fields separated by a
+tab (`deleted<TAB>https://t.me/c/...`), printed as each one is done. Everything else goes to
+stderr, prefixed with the command's name. The token never appears in either.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done. For `find` and `check`: whatever was found. |
+| 1 | Not done: Telegram refused, a post is not known, or the configuration is wrong. |
+| 2 | Bad command line. |
+| 3, 6, 7 | `edit` not made: the new text adds a link that is already posted (3), `#`-marked in a tier topic (6), or archived (7). |
+| 4 | Done at Telegram, but storing it failed. For `edit`: run the same edit again. |
+| 5 | Unknown: the connection failed mid-request. stdout shows what was done before it. |
+| 8 | Telegram refused to delete at least one post: delete it by hand, then `check` it. |
+
+**Beside the running bot.** The bot and these commands share one SQLite file. It is in WAL
+mode, every change is one short transaction, and a writer waits (up to 30 seconds) for the
+other's transaction instead of failing, so they can run at the same time. The table of kept
+texts is added to an existing database the first time a new version opens it; nothing else in
+it changes.
 
 ## Old messages (`archive/`)
 
@@ -279,7 +422,7 @@ The Bot API can't fetch history, but the bot learns older messages from chat exp
 3. Restart the bot: on startup it imports every `archive/**/result.json` it hasn't seen
    (tracked by content hash; live-seen messages are never overwritten). On a fresh database
    it then background-scans for posts deleted since the export. `/scan_everything` repeats
-   both steps on demand.
+   both steps on demand (its scan leaves General out).
 
 `archive/` is git-ignored but included in the Docker image, so deploys ship it privately.
 

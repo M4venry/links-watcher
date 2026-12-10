@@ -1,23 +1,38 @@
-"""The ``links-watcher`` command: runs the bot, or ``links-watcher post ...`` publishes a message."""
+"""The ``links-watcher`` command: runs the bot, or one of the commands that work beside it."""
 
 from __future__ import annotations
 
 import sys
 
-USAGE = """usage: links-watcher             run the bot (long polling)
-       links-watcher post ...    publish a message into a topic as the bot (see: links-watcher post -h)"""
+USAGE = """usage: links-watcher                  run the bot (long polling)
+       links-watcher post ...         publish a message, or a batch of them, into a topic as the bot
+       links-watcher edit ...         replace the text of a message the bot sent
+       links-watcher show ...         print the kept text of a message
+       links-watcher delete ...       delete posts and forget them
+       links-watcher archive ...      archive posts, like /archive
+       links-watcher unarchive ...    make archived links free again, like /unarchive
+       links-watcher check ...        confirm posts still exist; forget the deleted ones
+       links-watcher find ...         look a link or a hashtag up in the database
+       (each command explains itself with -h)"""
+
+
+MANAGE = ("edit", "show", "delete", "archive", "unarchive", "check", "find")
 
 
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
-        from .bot import main as run_bot  # imported late: posting must not load the whole bot
+        from .bot import main as run_bot  # imported late: the commands must not load the whole bot
 
         run_bot()
     elif argv[0] == "post":
         from .post import main as post
 
         sys.exit(post(argv[1:]))
+    elif argv[0] in MANAGE:
+        from .manage import main as manage
+
+        sys.exit(manage(argv[0], argv[1:]))
     elif argv[0] in ("-h", "--help"):
         print(USAGE)
     else:

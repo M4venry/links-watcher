@@ -27,6 +27,7 @@ from links_watcher.bot import (
     tier_topic_ids,
     run_scan,
     to_incoming,
+    SCAN_CANCELLED_TEXT,
 )
 from links_watcher.checker import (
     ARCHIVED_TEXT,
@@ -1776,7 +1777,11 @@ def test_scan_everything_reimports_then_sweeps(store, monkeypatch, tmp_path):
         calls.append(("import", str(directory), force))
         return 2
 
-    async def fake_sweep(store, responder, chat_id, username, *, pause=0.0, lock=None, on_progress=None, forum=False):
+    async def fake_sweep(
+        store, responder, chat_id, username, *, pause=0.0, lock=None, on_progress=None, forum=False,
+        skip_general=False,
+    ):
+        assert skip_general  # /scan_everything leaves General out
         calls.append(("sweep", chat_id, pause, lock is not None, forum))
         if on_progress is not None:
             on_progress(94, 94)
@@ -2068,3 +2073,214 @@ def test_responder_existence_check():
     assert check(FakeBot()) is True
     assert check(FakeBot(BadRequest("Message to react not found"))) is False
     assert check(FakeBot(BadRequest("Chat not found"))) is True  # never purge on unclear errors
+
+
+# --- /scan_everything sent again while one is running ----------------------
+
+
+class ScanBot(FakeBot):
+    """A FakeBot whose existence checks take a moment, so that a scan can be caught in the middle."""
+
+    def __init__(self, store):
+        super().__init__(store)
+        self.checks: list[int] = []
+        self.gone: set[int] = set()
+
+    async def set_message_reaction(self, chat_id, message_id, reaction):
+        self.checks.append(message_id)
+        await asyncio.sleep(0.01)
+        if message_id in self.gone:
+            raise BadRequest("Message to react not found")
+
+
+@pytest.fixture
+def scans(store, monkeypatch, tmp_path):
+    """A chat with three stored posts, and start() to send /scan_everything as the bot would run it."""
+    from links_watcher import bot as bot_module
+
+    for message_id in (10, 11, 12):
+        store.save_message(CHAT_ID, message_id, 101, {f"example.com/{message_id}": f"example.com/{message_id}"}, [], 1)
+    monkeypatch.setattr(bot_module, "FULL_SCAN_PAUSE", 0)
+    env = SimpleNamespace(bot=ScanBot(store), imports=0)
+
+    def fake_import(store, directory, force=False):
+        env.imports += 1
+        return 1
+
+    monkeypatch.setattr(bot_module, "import_archive_dir", fake_import)
+    env.context = SimpleNamespace(
+        bot=env.bot,
+        bot_data={
+            "store": store, "allowed_chats": set(), "seen_chats": set(),
+            "lock": asyncio.Lock(), "archive_dir": str(tmp_path),
+        },
+    )
+
+    async def reply_text(text, **kwargs):
+        env.bot.next_id += 1
+        env.bot.replies.append(text)
+        return SimpleNamespace(message_id=env.bot.next_id)
+
+    def start(forum=True):
+        message = SimpleNamespace(
+            message_id=500, text="/scan_everything", reply_text=reply_text,
+            chat=Chat(id=CHAT_ID, type=Chat.SUPERGROUP, title="g", is_forum=forum),
+        )
+        update = SimpleNamespace(effective_message=message)
+        return asyncio.create_task(bot_module.on_scan_everything(update, env.context))
+
+    async def until(condition):
+        while not condition():
+            await asyncio.sleep(0.001)
+
+    env.start, env.until = start, until
+    return env
+
+
+def test_scan_everything_sent_again_cancels_the_running_scan_and_starts_over(scans):
+    bot = scans.bot
+
+    async def go():
+        first = scans.start()
+        await scans.until(lambda: bot.checks == [10, 11])  # the first scan is half way
+        second = scans.start()
+        await asyncio.wait({first, second})
+        return first, second
+
+    first, second = asyncio.run(go())
+    assert first.cancelled() and second.exception() is None
+    # The first scan stopped where it was; the second went through every post from the beginning.
+    assert bot.checks == [10, 11, 10, 11, 12] and scans.imports == 2
+    assert bot.replies == [SCANNING_TEXT, SCANNING_TEXT]
+    first_placeholder, second_placeholder = 5001, 5002
+    assert [text for mid, text in bot.edits if mid == first_placeholder] == [SCAN_CANCELLED_TEXT]
+    results = [text for mid, text in bot.edits if mid == second_placeholder]
+    assert len(results) == 1 and results[0].startswith("Full scan done.") and "Posts checked: 3" in results[0]
+    assert not scans.context.bot_data["lock"].locked()
+    assert scans.context.bot_data["full_scans"][CHAT_ID] == set()
+
+
+def test_scan_everything_triggered_repeatedly_leaves_exactly_one_scan(scans):
+    bot = scans.bot
+
+    async def go():
+        tasks = [scans.start()]
+        await scans.until(lambda: bot.checks)
+        tasks += [scans.start(), scans.start(), scans.start()]  # three more, before anything can react
+        await asyncio.sleep(0)
+        assert len(scans.context.bot_data["full_scans"][CHAT_ID]) == 4
+        await asyncio.wait(tasks)
+        return tasks
+
+    tasks = asyncio.run(go())
+    assert [task.cancelled() for task in tasks] == [True, True, True, False]
+    assert bot.checks == [10, 10, 11, 12]  # one check of the first scan, then one whole scan
+    assert sum(text.startswith("Full scan done.") for _, text in bot.edits) == 1
+    # Scans cancelled before they began never showed a progress message; the others were closed.
+    assert bot.replies == [SCANNING_TEXT, SCANNING_TEXT]
+    assert [text for mid, text in bot.edits if mid == 5001] == [SCAN_CANCELLED_TEXT]
+    assert not scans.context.bot_data["lock"].locked()
+
+
+def test_scan_everything_runs_again_normally_after_one_has_finished(scans):
+    async def go():
+        await scans.start()
+        await scans.start()
+
+    asyncio.run(go())
+    assert scans.bot.checks == [10, 11, 12, 10, 11, 12]
+    assert SCAN_CANCELLED_TEXT not in [text for _, text in scans.bot.edits]
+
+
+def test_a_scan_cancelled_while_forgetting_a_post_finishes_that_post_first(scans, store):
+    bot = scans.bot
+    bot.gone.add(10)
+    store.set_warning(CHAT_ID, 10, "hashtag", Warning(7001, NEW_HASHTAG_TEXT))
+    deleting = asyncio.Event()
+    real_delete = bot.delete_message
+
+    async def slow_delete(chat_id, message_id):
+        deleting.set()
+        await asyncio.sleep(0.02)
+        await real_delete(chat_id, message_id)
+
+    bot.delete_message = slow_delete
+
+    async def go():
+        first = scans.start()
+        await deleting.wait()  # post 10 is out of the database, its reply not yet out of the chat
+        first.cancel()
+        await asyncio.wait({first})
+        return first
+
+    first = asyncio.run(go())
+    assert first.cancelled()
+    assert bot.deleted == [7001]  # the reply was still removed: nothing is left half done
+    assert not store.has_message(CHAT_ID, 10) and store.get_warnings(CHAT_ID, 10) == {}
+    assert bot.checks == [10]  # and the scan went no further
+    assert not scans.context.bot_data["lock"].locked()
+
+
+def test_run_scan_cancelled_stops_the_progress_updates_and_says_so(tg):
+    async def scan():
+        await asyncio.sleep(10)
+        return ["never"]
+
+    async def go():
+        task = asyncio.create_task(run_scan(tg.responder(5), CHAT_ID, scan, tick=0.005))
+        await asyncio.sleep(0.03)
+        task.cancel()
+        await asyncio.wait({task})
+        await asyncio.sleep(0.03)  # a ticker left running would overwrite the message again
+        return task
+
+    assert asyncio.run(go()).cancelled()
+    assert tg.warnings_for(5) == [SCAN_CANCELLED_TEXT]
+
+
+def test_scan_everything_does_not_block_the_bot_while_it_runs(store):
+    app = build_app("123:abc", store, set())
+    blocking = {
+        next(iter(handler.commands)): handler.block
+        for handler in app.handlers[0]
+        if isinstance(handler, CommandHandler)
+    }
+    assert blocking.pop("scan_everything") is False  # or a second /scan_everything would wait for the first
+    assert all(blocking.values())
+
+
+def test_scan_everything_skips_general_and_says_so(scans, store):
+    store.save_message(CHAT_ID, 20, None, {"example.com/20": "example.com/20"}, [], 1)  # in General
+    store.save_message(CHAT_ID, 21, 1, {}, ["#chat"], 1)  # General again, stored with its topic id
+    scans.bot.gone.add(20)  # deleted, but nothing looks: its link is compared with nothing anyway
+
+    async def go():
+        await scans.start()
+
+    asyncio.run(go())
+    assert scans.bot.checks == [10, 11, 12]  # only the posts in topics cost an existence check
+    result = scans.bot.edits[-1][1]
+    assert "Posts checked: 3; deleted posts forgotten: 0" in result
+    assert "Skipped: 2 posts in General (use /general_repeated_links to check those)" in result
+    assert "Now tracking: 5 posts" in result and store.has_message(CHAT_ID, 20)
+
+
+def test_scan_everything_checks_everything_in_a_group_without_topics(scans, store):
+    store.save_message(CHAT_ID, 20, None, {"example.com/20": "example.com/20"}, [], 1)
+
+    async def go():
+        await scans.start(forum=False)
+
+    asyncio.run(go())
+    assert scans.bot.checks == [10, 11, 12, 20]  # no topics, so no General to leave out
+    assert "Skipped" not in scans.bot.edits[-1][1]
+
+
+def test_sweep_all_checks_general_unless_told_to_skip_it(store, tg):
+    store.save_message(CHAT_ID, 10, 101, {"a.com": "a.com"}, [], 1)
+    store.save_message(CHAT_ID, 20, None, {"b.com": "b.com"}, [], 1)
+    # The startup scan of a fresh database (and anything else that doesn't ask) still checks all.
+    assert asyncio.run(sweep_all(store, tg.responder(0), CHAT_ID, None, forum=True)) == (2, 0)
+    tg.checks.clear()
+    assert asyncio.run(sweep_all(store, tg.responder(0), CHAT_ID, None, forum=True, skip_general=True)) == (1, 0)
+    assert tg.checks == [10]

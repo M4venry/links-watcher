@@ -10,7 +10,7 @@ import contextlib
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Collection, Iterable, Literal, Protocol
+from typing import Callable, Collection, Coroutine, Iterable, Literal, Protocol
 
 from .normalize import clickable_url, is_design_reference, normalize_hashtag, normalize_url
 from .store import GENERAL_TOPIC_ID, Archived, MessageRef, Store, Warning
@@ -51,6 +51,32 @@ MARK_ADVICE = (
     "edit the message and remove it. Otherwise please post the link where design references go."
 )
 MAX_REPLY_LEN = 4000  # Telegram allows 4096 (UTF-16 units); leave headroom
+
+
+def says_message_missing(description: str) -> bool:
+    """Does this Telegram error say the message is gone (rather than the chat, or a right)?"""
+    text = description.lower()
+    return "message" in text and ("not found" in text or "invalid" in text) and "chat" not in text
+
+
+async def finish(step: Coroutine) -> None:
+    """Run ``step`` to its end even if this task is cancelled meanwhile; the cancellation is passed on after it.
+
+    For the steps that must not stop half way: a post taken out of the database whose warnings
+    were then never removed from the chat would leave replies nobody keeps track of.
+    """
+    task = asyncio.ensure_future(step)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    task.result()
 
 
 class Responder(Protocol):
@@ -190,7 +216,8 @@ class Checker:
                 await asyncio.sleep(self.pause)
             self.cache[message_id] = ok = await self.responder.message_exists(self.chat_id, message_id)
             if not ok:
-                await self._forget(message_id)
+                # Forgetting is all or nothing: a scan cancelled here still finishes this post.
+                await finish(self._forget(message_id))
         return self.cache[message_id]
 
     async def _forget(self, message_id: int) -> None:
@@ -419,17 +446,24 @@ async def sweep_all(
     lock: asyncio.Lock | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     forum: bool = False,
+    skip_general: bool = False,
 ) -> tuple[int, int]:
     """Confirm every stored post in a chat still exists; forget the deleted ones.
+
+    ``skip_general``: in a forum, leave the posts of the General topic unchecked. Telegram limits
+    the existence checks to about 20 a minute, so what isn't checked is time saved; General's links
+    are never compared with the topics', and /general_repeated_links verifies them when it is used.
 
     Returns (checked, forgotten). Unlike ``recheck`` this looks at *all* posts, not just warned ones,
     which is what a rebuilt database needs. The lock is taken one message at a time so new messages
     aren't blocked while the (slow) Telegram calls happen; ``pause`` spaces those calls out.
+    Cancelling the task stops it between two posts (or during an existence check, which changes
+    nothing); a deleted post it is in the middle of forgetting is finished first.
     ``on_progress(done, total)`` is called after each post, so a caller can show how far it got.
     """
     checker = Checker(store, responder, chat_id, username, forum=forum)
     guard = lock or contextlib.nullcontext()
-    message_ids = store.all_message_ids(chat_id)
+    message_ids = store.all_message_ids(chat_id, topics_only=forum and skip_general)
     for done, message_id in enumerate(message_ids, 1):
         if pause:
             await asyncio.sleep(pause)

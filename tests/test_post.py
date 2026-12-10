@@ -825,3 +825,205 @@ def test_cli_rejects_unknown_commands(capsys):
         cli.main(["psot"])
     assert exit_info.value.code == 2
     assert "unknown command" in capsys.readouterr().err
+
+
+# --- kept texts ----------------------------------------------------------
+
+
+def test_the_text_of_a_sent_message_is_kept_even_without_links(run, tg, store):
+    tg.script.append(ok(tg_message(40, "just words")))
+    assert run("just words")[0] == 0
+    kept = store.post(CHAT_ID, 40)
+    assert kept.text == "just words" and kept.thread_id == 101 and kept.posted_at == 1_800_000_000
+    assert not store.has_message(CHAT_ID, 40)  # still nothing among the links and hashtags
+
+
+def test_the_same_text_is_not_posted_twice_to_one_topic(run, tg):
+    tg.script.append(ok(tg_message(40, "just words")))
+    assert run("just words")[0] == 0
+    code, out, err = run("just words")
+    assert code == 3 and out == "" and f"{LINK}/101/40" in err
+    assert len(tg.requests) == 1
+    tg.script.append(ok(tg_message(41, "just words", topic=102)))
+    assert run("just words", tier="2")[0] == 0  # another topic is another matter
+    tg.script.append(ok(tg_message(42, "just words")))
+    assert run("just words", "--allow-duplicate")[0] == 0
+
+
+def test_a_database_from_before_kept_texts_is_upgraded_in_place(tmp_path):
+    path = str(tmp_path / "old.db")
+    old = Store(path)
+    old.save_message(CHAT_ID, 5, 101, {"example.com/a": "https://example.com/a"}, ["#news"], 1)
+    old.db.execute("DROP TABLE posts")  # what a database written by an older version looks like
+    old.db.commit()
+    old.close()
+    upgraded = Store(path)
+    assert upgraded.post(CHAT_ID, 5) is None and upgraded.message_links(CHAT_ID, 5) == ["example.com/a"]
+    upgraded.save_text(CHAT_ID, 5, 101, "words", 1)
+    assert upgraded.post(CHAT_ID, 5).text == "words"
+    upgraded.close()
+
+
+def test_forgetting_a_message_drops_its_kept_text(store):
+    store.save_text(CHAT_ID, 5, 101, "words", 1)
+    store.purge_message(CHAT_ID, 5)
+    assert store.post(CHAT_ID, 5) is None
+
+
+# --- batches -------------------------------------------------------------
+
+
+def refused(description):
+    return 400, {"ok": False, "error_code": 400, "description": f"Bad Request: {description}"}
+
+
+@pytest.fixture
+def batch(tmp_path, capsys):
+    """batch(items, *args) -> (exit code, stdout, stderr); ``items`` is a list, or the raw file text."""
+
+    def _batch(items, *args):
+        path = tmp_path / "batch.json"
+        path.write_text(items if isinstance(items, str) else json.dumps(items), encoding="utf-8")
+        code = post.main(["--batch", str(path), *args])
+        out, err = capsys.readouterr()
+        assert TOKEN not in out + err
+        return code, out, err
+
+    return _batch
+
+
+THREE = [
+    {"tier": 1, "text": "one https://example.com/1"},
+    {"tier": 2, "text": "two, no link"},
+    {"topic": 555, "text": "Watch out: three"},
+]
+
+
+def three_answers():
+    return [
+        ok(tg_message(51, THREE[0]["text"], entities=[("url", "https://example.com/1")])),
+        ok(tg_message(52, THREE[1]["text"], topic=102)),
+        ok(tg_message(53, THREE[2]["text"], topic=555)),
+    ]
+
+
+def test_batch_sends_every_item_paced_and_prints_each_link(batch, tg, store):
+    tg.script += three_answers()
+    code, out, err = batch(THREE)
+    assert code == 0
+    assert out.splitlines() == [f"{LINK}/101/51", f"{LINK}/102/52", f"{LINK}/555/53"]
+    assert [r.get("message_thread_id") for r in tg.requests] == [101, 102, 555]
+    assert tg.requests[2]["entities"] == [{"type": "bold", "offset": 0, "length": 16}]
+    assert tg.sleeps == [post.BATCH_PAUSE, post.BATCH_PAUSE]  # between sends: about 20 a minute
+    assert store.message_links(CHAT_ID, 51) == ["example.com/1"]
+    assert [store.post(CHAT_ID, mid).text for mid in (51, 52, 53)] == [item["text"] for item in THREE]
+
+
+def test_batch_accepts_one_json_object_per_line_and_stdin(tg, monkeypatch, capsys):
+    lines = "\n".join(json.dumps(item) for item in THREE) + "\n\n"
+    monkeypatch.setattr(post.sys, "stdin", io.TextIOWrapper(io.BytesIO(lines.encode())))
+    tg.script += three_answers()
+    assert post.main(["--batch", "-"]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 3
+
+
+def test_batch_sends_nothing_if_any_item_fails_the_checks(batch, tg, store):
+    store.save_message(CHAT_ID, 5, 101, {"example.com/taken": "https://example.com/taken"}, [], 1)
+    items = [THREE[0], {"tier": 1, "text": "x https://example.com/taken"}, {"tier": 1, "text": "y" * 5000}]
+    code, out, err = batch(items)
+    assert code == 3 and out == "" and tg.requests == []  # the first failing item's code
+    assert "item 2: error: refused, 1 link(s) already posted" in err
+    assert "item 3: error: the text is 5000 characters" in err
+    assert "2 of 3 item(s) failed the checks (item 2, 3); nothing sent" in err
+
+
+@pytest.mark.parametrize(
+    "items, code, words",
+    [
+        ([{"tier": 1, "text": "a example.com/x"}, {"tier": 2, "text": "b example.com/x"}], 3, "already in item 1"),
+        ([{"tier": 1, "text": "same"}, {"tier": 1, "text": "same"}], 3, "same text and topic as item 1"),
+        ([{"tier": 1, "text": "a https://example.com/#"}], 6, 'ending in "#"'),
+        ([{"tier": 1, "text": " "}], 1, "the text is empty"),
+        ([{"tier": 1, "text": "a", "allow-duplicate": True}], 1, "unknown key(s) allow-duplicate"),
+        ([{"text": "a"}], 1, "needs 'tier' or 'topic'"),
+        ([{"tier": "1", "text": "a"}], 1, "must be a whole number"),
+        ([{"tier": 1, "text": "a", "allow_duplicate": "yes"}], 1, "must be true or false"),
+        ([{"tier": 9, "text": "a"}], 1, "no topic for tier 9"),
+        (["a"], 1, "not a JSON object"),
+        ("[{", 1, "not valid JSON"),
+        ("[]", 1, "holds no items"),
+    ],
+)
+def test_batch_refuses_bad_items_before_sending_anything(batch, tg, items, code, words):
+    got, out, err = batch(items)
+    assert got == code and out == "" and tg.requests == []
+    assert words in err
+
+
+def test_batch_allow_flags_work_per_item_and_for_the_whole_run(batch, tg):
+    items = [{"tier": 1, "text": "a example.com/x"}, {"tier": 2, "text": "b example.com/x", "allow_duplicate": True}]
+    assert batch(items, "--dry-run")[0] == 0
+    items[1].pop("allow_duplicate")
+    assert batch(items, "--dry-run")[0] == 3
+    assert batch(items, "--dry-run", "--allow-duplicate")[0] == 0
+    assert tg.requests == []
+
+
+def test_batch_stops_at_the_first_failure_and_says_what_went_out(batch, tg, store):
+    tg.script += [three_answers()[0], refused("message thread not found")]
+    code, out, err = batch(THREE)
+    assert code == 1
+    assert out == f"{LINK}/101/51\n" and len(tg.requests) == 2  # item 3 was never tried
+    assert "batch stopped at item 2 of 3" in err
+    assert "sent: item 1 (their links are on stdout)" in err
+    assert "item 2: not sent" in err and "not attempted: item 3" in err
+    assert "rerun with --start 2" in err
+
+
+def test_rerunning_a_stopped_batch_does_not_post_twice(batch, tg):
+    tg.script += [*three_answers()[:2], URLError("reset")]
+    code, out, err = batch(THREE)
+    assert code == 5 and len(out.splitlines()) == 2
+    assert "item 3: UNKNOWN" in err and "--start 3 if it is not there" in err
+    # The same command again: what already went out is recognised, and nothing is sent.
+    code, out, err = batch(THREE)
+    assert code == 3 and out == "" and len(tg.requests) == 3
+    assert "item 1: error: refused, 1 link(s) already posted" in err
+    assert "item 2: error: refused, this exact text was already posted" in err
+    # --start picks up where it stopped.
+    tg.script.append(three_answers()[2])
+    code, out, err = batch(THREE, "--start", "3")
+    assert code == 0 and out == f"{LINK}/555/53\n"
+
+
+def test_batch_sent_but_not_recorded_stops_and_points_past_the_item(batch, tg, monkeypatch):
+    monkeypatch.setattr(Store, "save_text", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    tg.script += three_answers()
+    code, out, err = batch(THREE)
+    assert code == 4 and out == f"{LINK}/101/51\n" and len(tg.requests) == 1
+    assert "item 1: SENT as well" in err and "rerun with --start 2" in err
+
+
+def test_batch_waits_out_a_rate_limit(batch, tg):
+    tg.script += [three_answers()[0], flood(7), *three_answers()[1:]]
+    code, out, err = batch(THREE)
+    assert code == 0 and len(out.splitlines()) == 3
+    assert tg.sleeps == [post.BATCH_PAUSE, 8, post.BATCH_PAUSE]
+
+
+def test_batch_dry_run_and_start_bounds(batch, tg):
+    code, out, err = batch(THREE, "--dry-run")
+    assert code == 0 and out == "" and "would send 3 message(s)" in err
+    assert batch(THREE, "--start", "4")[0] == 1
+    assert tg.requests == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--batch", "b.json", "--tier", "1"], ["--batch", "b.json", "--text-file", "t"], ["--tier", "1"],
+     ["--tier", "1", "--text-file", "t", "--start", "2"]],
+)
+def test_batch_usage_errors(argv):
+    with pytest.raises(SystemExit) as exit_info:
+        post.main(argv)
+    assert exit_info.value.code == 2
