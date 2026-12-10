@@ -16,6 +16,9 @@ A "#"-marked link aimed at a tier topic (a topic named in TIER_TOPICS) also stop
 (exit 6): design references don't belong there, and the bot would answer such a message with a
 warning. ``--allow-design-reference`` sends it anyway.
 
+The text goes out as plain text (no parse_mode, so nothing in it ever needs escaping), with one
+piece of formatting: a line starting with "Watch out:" is sent in bold, through a message entity.
+
 Output: stdout carries one line and only on success, the t.me link of the new message. Everything
 else goes to stderr. Exit codes:
 
@@ -184,6 +187,33 @@ def read_text(source: str) -> str:
     return text
 
 
+BOLD_PREFIX = "Watch out:"  # a line starting with this is sent in bold
+
+
+def bold_entities(text: str) -> list[dict]:
+    """A bold entity for every line of ``text`` that starts with "Watch out:" (indentation aside).
+
+    Formatting by entity instead of by parse_mode keeps the text plain: no character in it can be
+    taken for markup. Offsets and lengths are in UTF-16 code units, as the Bot API counts them,
+    and cover the line without its surrounding whitespace.
+    """
+    entities: list[dict] = []
+    offset = 0  # UTF-16 units before the current line
+    for line in text.split("\n"):
+        body = line.strip()
+        if body.startswith(BOLD_PREFIX):
+            indent = utf16_len(line[: len(line) - len(line.lstrip())])
+            entities.append({"type": "bold", "offset": offset + indent, "length": utf16_len(body)})
+        offset += utf16_len(line) + 1  # the line and its "\n"
+    return entities
+
+
+def entity_text(text: str, entity: Mapping) -> str:
+    """The part of ``text`` an entity covers."""
+    data = text.encode("utf-16-le")
+    return data[entity["offset"] * 2 : (entity["offset"] + entity["length"]) * 2].decode("utf-16-le")
+
+
 # Telegram decides what counts as a link only once the message is sent, so before sending this
 # approximates it: anything with a scheme or "www.", and bare domains such as "example.com/a".
 # Over-matching is harmless here - a false candidate only matters if that very key is stored.
@@ -326,9 +356,15 @@ def call_api(token: str, method: str, payload: dict) -> dict:
     raise AssertionError("unreachable")
 
 
-def send_message(token: str, chat_id: int, topic: int, text: str) -> dict:
-    """Plain text (no parse_mode), no link preview, into ``topic``."""
+def send_message(token: str, chat_id: int, topic: int, text: str, entities: list[dict] | None = None) -> dict:
+    """Plain text (no parse_mode), no link preview, into ``topic``.
+
+    ``entities`` add formatting on top (the bold lines). Telegram still finds the links and
+    hashtags itself and returns them next to ours, so what gets recorded doesn't change.
+    """
     payload: dict = {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
+    if entities:
+        payload["entities"] = entities
     if topic != GENERAL_TOPIC_ID:  # General has no thread id in the Bot API: leaving it out lands there
         payload["message_thread_id"] = topic
     message = call_api(token, "sendMessage", payload)
@@ -417,13 +453,21 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
         say(f"links: {len(keys)} ({marked} of them #-marked design references, {len(copies)} already posted)")
         say(f"hashtags: {' '.join(tags) or 'none'}")
         say(f"new hashtags: {' '.join(fresh) or 'none'}")
+        bold = bold_entities(text)
+        for entity in bold:
+            say(f"bold line: {entity_text(text, entity)}")
+        if not bold:
+            say(f'bold lines: none (no line starts with "{BOLD_PREFIX}")')
 
         where = "General" if topic == GENERAL_TOPIC_ID else f"topic {topic}"
         if args.dry_run:
-            say(f"dry run: would send {utf16_len(text)} characters to {where}; nothing sent, nothing recorded")
+            say(
+                f"dry run: would send {utf16_len(text)} characters to {where}, {len(bold)} line(s) in bold; "
+                "nothing sent, nothing recorded"
+            )
             return EXIT_OK
 
-        message = send_message(token, chat_id, topic, text)
+        message = send_message(token, chat_id, topic, text, bold)
         # From here on the message is out: whatever happens, its link must reach stdout.
         message_id = int(message["message_id"])
         asked = None if topic == GENERAL_TOPIC_ID else topic
@@ -444,6 +488,8 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
             for key, refs in late.items():
                 if key not in keys and len(refs) > 1:
                     say(f"warning: the sent message repeats a link not spotted before sending: {key}")
+        if bold and not any(entity.get("type") == "bold" for entity in message.get("entities") or []):
+            say("warning: Telegram did not keep the bold formatting of the message")
         if in_tier:
             for key in marked_links(normalize_all(*extract_from_message(message))[0]):
                 if key not in marks:
