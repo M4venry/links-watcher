@@ -9,10 +9,11 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Callable, Collection, Iterable, Literal, Protocol
 
 from .normalize import clickable_url, is_design_reference, normalize_hashtag, normalize_url
-from .store import GENERAL_TOPIC_ID, MessageRef, Store, Warning
+from .store import GENERAL_TOPIC_ID, Archived, MessageRef, Store, Warning
 
 log = logging.getLogger("links_watcher")
 
@@ -34,7 +35,14 @@ RETRACTED_TEXT = {
     "link": "No longer a repeated link.",
     "hashtag": "No longer a new hashtag.",
     "mark": 'No link ending in "#" here any more.',
+    "archived": "No archived link here any more.",
 }
+# A link an admin archived with /archive, posted again.
+ARCHIVED_TEXT = "Archived link found!"
+NO_ARCHIVED_TEXT = "No archived links."
+ARCHIVED_HEADER = "Archived links"
+NO_REASON_TEXT = "no reason given"
+MAX_REASON_LEN = 300  # of a reason quoted in a reply; the full one stays in the database
 # A "#"-marked link (a design reference) posted in a tier topic, where those don't belong.
 MARK_TEXT = 'Link ending in "#" found!'
 MARK_ADVICE = (
@@ -116,6 +124,40 @@ async def retract(store: Store, responder: Responder, chat_id: int, source: int,
     store.delete_warning(chat_id, source, kind)
 
 
+def archive_date(timestamp: int) -> str:
+    """The day something was archived, as 2026-12-31 (UTC)."""
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d")
+
+
+def _reason(record: Archived) -> str:
+    reason = " ".join(record.reason.split())
+    return (reason[: MAX_REASON_LEN - 1] + "…" if len(reason) > MAX_REASON_LEN else reason) or NO_REASON_TEXT
+
+
+def archived_text(links: dict[str, str], archived: dict[str, Archived]) -> str:
+    """The reply to a post holding archived links: each link, when it was archived, and why.
+
+    ``links`` are the post's own (key -> raw url); the link is shown the way it was just posted.
+    """
+    lines = [
+        f"{clickable_url(links[key])}\narchived on {archive_date(record.archived_at)}: {_reason(record)}"
+        for key, record in archived.items()
+    ]
+    return ARCHIVED_TEXT + "\n" + "\n".join(lines)
+
+
+def list_archived(store: Store, chat_id: int) -> list[str]:
+    """Every archived link with its date and reason, oldest first, as reply texts."""
+    records = store.archived_links(chat_id).values()
+    if not records:
+        return [NO_ARCHIVED_TEXT]
+    blocks = [
+        f"{clickable_url(record.raw_url)}\narchived on {archive_date(record.archived_at)}: {_reason(record)}"
+        for record in records
+    ]
+    return _chunked(f"{ARCHIVED_HEADER}: {len(blocks)}", blocks)
+
+
 class Checker:
     """Existence checks for one chat, cached for one run.
 
@@ -153,6 +195,10 @@ class Checker:
 
     async def _forget(self, message_id: int) -> None:
         log.info("Message %s in chat %s was deleted; forgetting it", message_id, self.chat_id)
+        await self.forget(message_id)
+
+    async def forget(self, message_id: int) -> None:
+        """Take a post out of the live data, and tidy up the warnings that depended on it."""
         keys = self.store.message_links(self.chat_id, message_id)
         for orphan in self.store.purge_message(self.chat_id, message_id):
             await self.responder.delete(self.chat_id, orphan)
@@ -206,6 +252,24 @@ class Checker:
             self.store.set_warning(self.chat_id, source, "link", Warning(current.message_id, text))
         else:  # our warning is gone (deleted by an admin?); nothing left to keep in sync
             self.store.delete_warning(self.chat_id, source, "link")
+
+    async def resync_archived_warning(self, source: int) -> None:
+        """Bring an already-posted archived-link warning up to date (after an /unarchive)."""
+        current = self.store.get_warnings(self.chat_id, source).get("archived")
+        if current is None:
+            return
+        links = self.store.message_raw_links(self.chat_id, source)
+        archived = self.store.archived_links(self.chat_id, links)
+        if not archived:
+            await retract(self.store, self.responder, self.chat_id, source, "archived", current)
+            return
+        text = archived_text(links, archived)
+        if text == current.text:
+            return
+        if await self.responder.edit(self.chat_id, current.message_id, text):
+            self.store.set_warning(self.chat_id, source, "archived", Warning(current.message_id, text))
+        else:
+            self.store.delete_warning(self.chat_id, source, "archived")
 
 
 class _Progress:
@@ -403,6 +467,42 @@ async def recheck(
                 await checker.resync_link_warning(source)
 
 
+async def archive_post(
+    store: Store, responder: Responder, post: Incoming, text: str, reason: str, now: int
+) -> tuple[dict[str, str], bool] | None:
+    """Archive a post: record its links, drop it from the live data, then delete the message.
+
+    Returns (the archived links as key -> raw url, whether the message could be deleted), or None
+    if the post holds no link (nothing is changed then). The record is committed before anything
+    is deleted, and it stays if Telegram refuses the deletion: the caller then has to say so.
+    """
+    keys, _tags = normalize_all(post.urls, post.hashtags)
+    if not keys:
+        return None
+    store.archive_message(
+        post.chat_id, post.message_id, post.thread_id, keys, reason, now, post.created_at, text
+    )
+    # Out of the live data: its links are no copies any more, and the warnings that replied to it
+    # or pointed at it are removed or re-pointed, exactly as for a post found deleted.
+    checker = Checker(store, responder, post.chat_id, post.chat_username, forum=post.forum)
+    await checker.forget(post.message_id)
+    return keys, await responder.delete(post.chat_id, post.message_id)
+
+
+async def unarchive_links(
+    store: Store, responder: Responder, chat_id: int, username: str | None, keys: list[str], now: int
+) -> list[str]:
+    """Make links free to post again. Returns those that were archived.
+
+    Archived-link warnings already posted on other messages are edited or removed to match.
+    """
+    freed = [key for key in keys if store.unarchive(chat_id, key, now)]
+    checker = Checker(store, responder, chat_id, username)
+    for source in store.archived_warning_sources(chat_id, freed):
+        await checker.resync_archived_warning(source)
+    return freed
+
+
 async def handle(
     store: Store, responder: Responder, msg: Incoming, *, tier_topics: Collection[int] = ()
 ) -> None:
@@ -417,6 +517,10 @@ async def handle(
         # (every lookup skips them), so that taking the topic off the list brings them back.
         if keys or tags or store.has_message(msg.chat_id, msg.message_id):
             store.save_message(msg.chat_id, msg.message_id, msg.thread_id, keys, tags, msg.created_at)
+        return
+    if store.is_archived_post(msg.chat_id, msg.message_id):
+        # An archived post the bot could not delete, edited before an admin removed it by hand:
+        # it stays out of the live data, and is not answered with a warning about itself.
         return
     existing = store.get_warnings(msg.chat_id, msg.message_id)
     if not keys and not tags and not existing and not store.has_message(msg.chat_id, msg.message_id):
@@ -447,20 +551,25 @@ async def handle(
         await checker.resync_link_warning(source)
 
     marked = marked_links(keys) if msg.thread_id in tier_topics else {}
+    # Links an admin archived: like everything else, not looked at in General.
+    archived = {} if msg.in_general else store.archived_links(msg.chat_id, keys)
 
-    desired: dict[str, str | None] = {"link": None, "hashtag": None, "mark": None}
+    desired: dict[str, str | None] = {"link": None, "hashtag": None, "mark": None, "archived": None}
     if repeated:
         desired["link"] = repeated_text(msg.chat_id, msg.chat_username, repeated)
     if new_tags:
         desired["hashtag"] = NEW_HASHTAG_TEXT
     if marked:
         desired["mark"] = mark_text(marked)
+    if archived:
+        desired["archived"] = archived_text(keys, archived)
     # Did this edit add a repeated link / new hashtag / "#"-marked link the message didn't have
     # before? (Always true for a new message, since it had nothing before.)
     added = {
         "link": not set(earliest) <= before["link"],
         "hashtag": not set(new_tags) <= before["hashtag"],
         "mark": not set(marked) <= before["link"],
+        "archived": not set(archived) <= before["link"],
     }
 
     for kind, text in desired.items():

@@ -164,3 +164,43 @@ def test_rereading_an_export_does_not_restore_marks(tmp_path):
     store.save_message(CHAT_ID, 2, 1, {"outside.com": "https://outside.com"}, [], 5)
     assert import_archive_dir(store, archive, force=True) == 1  # what /scan_everything does
     assert store.message_links(CHAT_ID, 2) == ["outside.com"]
+
+
+# --- archived posts (/archive) --------------------------------------------
+
+
+def test_reimport_neither_resurrects_an_archived_post_nor_drops_its_record(tmp_path):
+    folder = tmp_path / "archive" / "ChatExport_2026-11-02"
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text(json.dumps(EXPORT), encoding="utf-8")
+    store = Store(str(tmp_path / "db.sqlite"))
+    assert import_archive_dir(store, tmp_path / "archive") == 1
+    # /archive on message 2: its links are recorded, the post leaves the live data.
+    store.archive_message(
+        CHAT_ID, 2, 1, {"example.com/post": "https://example.com/post"}, "outdated", 1_797_000_000, 1_700_000_000, "see"
+    )
+    store.purge_message(CHAT_ID, 2)
+    store.purge_message(CHAT_ID, 3)  # and a row that was simply lost
+    # /scan_everything re-reads every export, and so does a fresh import of the same file.
+    assert import_archive_dir(store, tmp_path / "archive", force=True) == 1
+    assert import_export(store, EXPORT) == (CHAT_ID, 0)  # nothing more to bring back
+    assert store.link_candidates(CHAT_ID, "example.com/post", 99) == []  # not back among the live posts
+    assert store.hashtag_candidates(CHAT_ID, "#books", 99) == []
+    assert store.link_candidates(CHAT_ID, "other.com/x", 99) == [MessageRef(3, 1)]  # the lost one is rebuilt
+    (record,) = store.archived_links(CHAT_ID).values()
+    assert (record.key, record.reason, record.message_id) == ("example.com/post", "outdated", 2)
+
+
+def test_unarchiving_does_not_bring_the_deleted_post_back_on_reimport():
+    store = Store(":memory:")
+    store.archive_message(CHAT_ID, 2, 1, {"example.com/post": "https://example.com/post"}, "", 2, 1, "see")
+    assert store.unarchive(CHAT_ID, "example.com/post", 3) == 1
+    import_export(store, EXPORT)
+    assert store.link_candidates(CHAT_ID, "example.com/post", 99) == []  # the post itself is still gone
+    assert store.archived_links(CHAT_ID) == {}  # and the link is free
+
+
+def test_new_database_seeded_from_exports_keeps_nothing_archived(tmp_path):
+    store = Store(":memory:")
+    import_export(store, EXPORT)
+    assert store.archived_links(CHAT_ID) == {} and not store.was_archived(CHAT_ID, 2)

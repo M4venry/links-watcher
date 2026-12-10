@@ -8,6 +8,8 @@ A [Telegram](https://core.telegram.org/bots) bot for groups (topics supported) t
 - Someone uses a hashtag nobody has used yet? The bot replies *A new hashtag is created!*
 - Someone posts a link ending in a bare `#` in a tier topic? The bot replies *Link ending in "#"
   found!* (see [Design references](#design-references-links-ending-in-)).
+- Someone posts a link an admin has archived? The bot replies *Archived link found!* with the
+  date and the reason (see [Archiving links](#archiving-links-archive)).
 
 The Bot API can't search old messages, so the bot keeps its own SQLite database of every
 link and hashtag it sees — and can backfill history from Telegram chat exports.
@@ -25,6 +27,9 @@ The bot fills in Telegram's `/` command menu on startup, so no BotFather setup i
 | `/hashtags` | List all hashtags used, alphabetically, with post counts. |
 | `/hashtag_links` | List each hashtag with the actual web links posted under it. |
 | `/hashtag_channel_links` | Same, with links to the Telegram posts instead. |
+| `/archive [reason]` | **Admins only**, sent as a reply to a post: record the post's links as archived, then delete the post. |
+| `/unarchive <link>` | **Admins only**: make an archived link free to post again. Several links may follow. |
+| `/archived` | List the archived links, with the date and the reason. |
 
 The listing commands (`/repeated_links`, `/general_repeated_links`, `/hashtag_links`,
 `/hashtag_channel_links`) and `/scan_everything` verify each post still exists first (Telegram
@@ -50,6 +55,53 @@ there, their posts never count as an earlier copy or use, and every command leav
 the topic was put on the list. The posts are still kept in the database, only skipped, so
 taking a topic off the list brings them back. A topic's id is the number before the message id
 in a link to any of its messages (`https://t.me/c/<chat>/<topic id>/<message id>`); General is `1`.
+
+## Archiving links (`/archive`)
+
+An admin retires a post, and every link in it, by **replying to the post** with `/archive`,
+optionally followed by a reason: `/archive out of date, see the wiki`.
+
+1. Each link of the post is recorded as archived: the link, the reason, the date, the topic, and
+   the whole text of the post, so nothing is lost.
+2. Only once that record is safely stored, the post is deleted, and then the `/archive` message
+   too. Nothing is left behind in the topic. The post also leaves the bot's live data: it no
+   longer counts as an earlier copy, and replies that hung on it or pointed at it are removed or
+   re-pointed, exactly as when a post is deleted by hand.
+
+From then on, whoever posts an archived link, in any topic the bot checks, gets the reply
+*Archived link found!* with the link, the date it was archived and the reason. It behaves like
+the other replies: one per message, next to a repeated-link or new-hashtag reply if those apply,
+edited or removed when the message is edited, and not brought back by an unrelated edit.
+[`links-watcher post`](#posting-as-the-bot-links-watcher-post) refuses such a link as well.
+
+- **Who.** Only the group's admins may use `/archive` and `/unarchive`, anonymous admins
+  included. Everyone else gets a refusal, and so does a message sent in the name of a channel.
+  `/archived` is open to everyone.
+- **What the bot needs.** The **Delete messages** admin right. Without it, or when Telegram
+  refuses the deletion (bots may not be able to delete a post older than 48 hours), the archive
+  record is kept, and the bot says so and asks for the post to be deleted by hand. In that case
+  the post and the `/archive` message both stay until someone removes them.
+- **Usage errors change nothing.** `/archive` that is not a reply, or a reply to a message with
+  no link in it, or to one of the bot's own replies, only gets a line saying how to use it. In
+  a topic, a message that replies to nothing technically "replies" to the message that created
+  the topic; the bot knows that and never touches it.
+- **Undo.** `/unarchive example.com/page` makes the link free again, and removes or edits the
+  *Archived link found!* replies already given for it. It does not bring the deleted post back
+  (its text stays in the archive record). The link is matched by the usual
+  [comparison rules](#how-links-are-compared), so any spelling of it will do. An unarchived link
+  can be archived again later.
+- **Where it applies.** Like every other check: not in the General topic and not in ignored
+  topics. A post *in* General can be archived; a post in an ignored topic cannot, since the bot
+  must not touch those. `#`-marked [design references](#design-references-links-ending-in-) are
+  a namespace of their own here too: archiving `example.com#` leaves `example.com` alone, and
+  the other way round.
+- **Only that post.** Other posts that hold the same link stay where they are and are not
+  flagged after the fact; archive those too if they should go. In an album, only the message
+  replied to is archived and deleted.
+- **Archive records are permanent.** Deleting posts by hand, the background re-check,
+  `/scan_everything` and re-importing a chat export never remove them, and a re-import never
+  brings an archived post back among the live ones, even if the export still contains it. The
+  records live in the same SQLite database (table `archived`).
 
 ## Design references (links ending in `#`)
 
@@ -108,8 +160,9 @@ Requires Python ≥ 3.11. Uses [uv](https://docs.astral.sh/uv/) here, but any
 pip/venv workflow works too.
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`) and copy the token.
-2. Add the bot to your group and **make it an admin** — it needs no admin rights turned on,
-   but as an admin it receives every message and can post in closed topics.
+2. Add the bot to your group and **make it an admin** — as an admin it receives every message
+   and can post in closed topics. The only admin right it uses is **Delete messages**, for
+   [`/archive`](#archiving-links-archive); everything else works with all rights turned off.
 3. Configure:
 
    ```bash
@@ -146,7 +199,7 @@ There is also `links-watcher-import archive/` to import chat exports manually
 Another program can publish a message into a topic with the bot's own token:
 
 ```bash
-links-watcher post --tier {1,2,3} --text-file PATH [--dry-run] [--allow-duplicate] [--allow-design-reference]
+links-watcher post --tier {1,2,3} --text-file PATH [--dry-run] [--allow-duplicate] [--allow-design-reference] [--allow-archived]
 links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads the text from stdin
 ```
 
@@ -167,6 +220,9 @@ links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads 
   and the id of one) is refused as well, with exit code 6: the bot would answer such a message
   from a person with a warning. Remove the `#`, or pass `--allow-design-reference` to send it as
   it is (the bot never sees its own messages, so no warning follows).
+- A link an admin [archived](#archiving-links-archive) is refused too, with exit code 7 and the
+  date and reason of the archiving on stderr. `--allow-archived` sends it anyway (the link stays
+  archived). Like the duplicate check, this is skipped for a post into General or an ignored topic.
 - **After sending**, the message is stored exactly as if the bot had seen it arrive (bots never
   receive their own messages), so the listing commands and later repeated-link warnings include it.
 - `--dry-run` does all the checks against the database but sends and stores nothing.
@@ -183,6 +239,7 @@ links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads 
 | 4 | **Sent**, but storing it failed. The link is still printed; don't send it again. |
 | 5 | Unknown: the connection failed mid-request, so the message may or may not be there. Check the topic before retrying. |
 | 6 | Not sent: a `#`-marked link (a design reference) in a post for a tier topic. |
+| 7 | Not sent: a link in the text was archived by an admin. |
 
 A rate limit (HTTP 429) is waited out and retried; nothing else is retried, so one run never
 posts twice.
