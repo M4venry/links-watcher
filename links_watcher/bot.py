@@ -17,6 +17,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from .checker import HashtagMode, Incoming, handle, list_hashtags, recheck, scan_repeats, sweep_all
 from .import_export import import_archive_dir
+from .normalize import with_design_mark
 from .store import Store
 
 log = logging.getLogger("links_watcher")
@@ -30,15 +31,18 @@ def extract(message: Message) -> tuple[list[str], list[str]]:
     """Pull links and hashtags out of a message's text or caption entities."""
     urls: list[str] = []
     hashtags: list[str] = []
-    types = [MessageEntity.URL, MessageEntity.TEXT_LINK, MessageEntity.HASHTAG]
-    parsed = {**message.parse_entities(types), **message.parse_caption_entities(types)}
-    for entity, text in sorted(parsed.items(), key=lambda kv: kv[0].offset):
-        if entity.type == MessageEntity.URL:
-            urls.append(text)
-        elif entity.type == MessageEntity.TEXT_LINK and entity.url:
-            urls.append(entity.url)
-        elif entity.type == MessageEntity.HASHTAG:
-            hashtags.append(text)
+    for body, entities in ((message.text, message.entities), (message.caption, message.caption_entities)):
+        data = (body or "").encode("utf-16-le")  # entity offsets are UTF-16 code units
+        for entity in sorted(entities or (), key=lambda e: e.offset):
+            end = (entity.offset + entity.length) * 2
+            text = data[entity.offset * 2 : end].decode("utf-16-le")
+            if entity.type == MessageEntity.URL:
+                # Telegram leaves a lone "#" out of the link; it marks a design reference.
+                urls.append(with_design_mark(text, data[end:].decode("utf-16-le")))
+            elif entity.type == MessageEntity.TEXT_LINK and entity.url:
+                urls.append(entity.url)
+            elif entity.type == MessageEntity.HASHTAG:
+                hashtags.append(text)
     return urls, hashtags
 
 
@@ -322,7 +326,8 @@ async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE)
             files = import_archive_dir(store, archive_dir, force=True)
             restored = len(store.all_message_ids(chat.id)) - before
         checked, forgotten = await sweep_all(
-            store, responder, chat.id, chat.username, pause=FULL_SCAN_PAUSE, lock=lock, on_progress=progress
+            store, responder, chat.id, chat.username,
+            pause=FULL_SCAN_PAUSE, lock=lock, on_progress=progress, forum=bool(chat.is_forum),
         )
         links, tags = store.stats(chat.id)
         posts = len(store.all_message_ids(chat.id))
@@ -352,7 +357,8 @@ COMMANDS = [
 
 HELP_TEXT = (
     "I reply when a message repeats a link posted before, or uses a hashtag nobody has used yet "
-    "(hashtags in General don't count).\n\nCommands:\n"
+    "(General doesn't count). A link ending in a bare # is a design reference: those are only "
+    "compared with each other.\n\nCommands:\n"
     + "\n".join(f"/{name} - {description}" for name, description in COMMANDS)
 )
 
@@ -379,9 +385,10 @@ async def initial_sweep(app: Application) -> None:
     responder = TelegramResponder(app.bot)
     for chat_id in store.chat_ids():
         try:
-            username = (await app.bot.get_chat(chat_id)).username
+            chat = await app.bot.get_chat(chat_id)
             checked, forgotten = await sweep_all(
-                store, responder, chat_id, username, pause=FULL_SCAN_PAUSE, lock=app.bot_data["lock"]
+                store, responder, chat_id, chat.username,
+                pause=FULL_SCAN_PAUSE, lock=app.bot_data["lock"], forum=bool(chat.is_forum),
             )
             log.info(
                 "Initial full scan of chat %s: %d posts checked, %d deleted ones forgotten",
@@ -396,20 +403,23 @@ async def recheck_loop(app: Application, interval: float, days: float, pause: fl
     store: Store = app.bot_data["store"]
     lock: asyncio.Lock = app.bot_data["lock"]
     responder = TelegramResponder(app.bot)
-    usernames: dict[int, str | None] = {}
+    chats: dict[int, tuple[str | None, bool]] = {}  # chat id -> (username, has topics)
     while True:
         await asyncio.sleep(interval)
         since = int(time.time() - days * 86400)
         for chat_id in app.bot_data["allowed_chats"] or store.warning_chats():
             try:
-                if chat_id not in usernames:
-                    usernames[chat_id] = (await app.bot.get_chat(chat_id)).username
-                await recheck(store, responder, chat_id, usernames[chat_id], since, lock=lock, pause=pause)
+                if chat_id not in chats:
+                    chat = await app.bot.get_chat(chat_id)
+                    chats[chat_id] = (chat.username, bool(chat.is_forum))
+                username, forum = chats[chat_id]
+                await recheck(store, responder, chat_id, username, since, lock=lock, pause=pause, forum=forum)
             except Exception:
                 log.exception("Re-check of chat %s failed", chat_id)
 
 
-def parse_chat_ids(raw: str) -> set[int]:
+def parse_ids(raw: str) -> set[int]:
+    """A comma-separated list of numeric ids (ALLOWED_CHAT_IDS, IGNORED_TOPIC_IDS)."""
     return {int(part) for part in raw.replace(" ", "").split(",") if part}
 
 
@@ -486,15 +496,21 @@ def main() -> None:
     token = os.environ["BOT_TOKEN"]
     db_path = os.environ.get("DB_PATH", "data/links_watcher.db")
     archive_dir = os.environ.get("ARCHIVE_DIR", "archive")
-    allowed = parse_chat_ids(os.environ.get("ALLOWED_CHAT_IDS", ""))
+    allowed = parse_ids(os.environ.get("ALLOWED_CHAT_IDS", ""))
+    ignored_topics = parse_ids(os.environ.get("IGNORED_TOPIC_IDS", ""))
     recheck_minutes = float(os.environ.get("RECHECK_MINUTES", "10"))
     recheck_days = float(os.environ.get("RECHECK_DAYS", "7"))
     if not allowed:
         log.warning("ALLOWED_CHAT_IDS is empty: the bot will work in ANY group it is added to")
-    log.info("Starting, db=%s archive=%s allowed_chats=%s", db_path, archive_dir, sorted(allowed) or "any")
+    log.info(
+        "Starting, db=%s archive=%s allowed_chats=%s ignored_topics=%s",
+        db_path, archive_dir, sorted(allowed) or "any", sorted(ignored_topics) or "none",
+    )
 
-    store = Store(db_path)
+    store = Store(db_path, ignored_topics)
     fresh = store.is_empty()  # before importing, so a lost database gets a one-off full scan
+    if rekeyed := store.upgrade():
+        log.info("Database upgraded: %d stored link(s) re-keyed (design references)", rekeyed)
     imported = import_archive_dir(store, archive_dir)
     log.info("Startup archive import: %d export(s) read, fresh database=%s", imported, fresh)
     app = build_app(

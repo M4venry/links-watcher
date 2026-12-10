@@ -10,6 +10,10 @@ Rules (what is IGNORED when comparing):
                       the query IS the content id, see KEEP_QUERY below)
 
 What is KEPT: the host and the path. Same site + different path = different link.
+
+Design references: a link with a bare "#" appended (``example.com/#``, ``example.com#``) is the
+owner's mark for "this site is posted as a design reference". Its key ends in "#", which no
+ordinary key can (fragments are dropped), so marked links only ever match other marked links.
 """
 
 from __future__ import annotations
@@ -39,6 +43,13 @@ KEEP_QUERY: dict[tuple[str, str], tuple[str, ...]] = {
     ("facebook.com", "/permalink.php"): ("story_fbid", "id"),
     ("facebook.com", "/story.php"): ("story_fbid", "id"),
 }
+
+# Appended to the key of a design reference (see the module docstring).
+DESIGN_MARK = "#"
+# Telegram ends a link before a "#" that nothing follows ("example.com#" -> link "example.com"),
+# so the mark can also be the text right after the link: a "#", then at most the punctuation that
+# closes a sentence, then whitespace or the end. "#section" or " #hashtag" are not marks.
+_MARK_AFTER_RE = re.compile(r"#[.,:;!?'\"`)\]}»…]*(?:\s|$)")
 
 # youtube.com/shorts/ID, /embed/ID, /live/ID and youtu.be/ID are all the same video.
 _YT_ID_PATH_RE = re.compile(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_\-]+)$")
@@ -77,6 +88,10 @@ def _normalize_path(path: str) -> str:
 def normalize_url(raw: str) -> str | None:
     """Return the comparison key for ``raw``, or None if it isn't a web link."""
     s = (raw or "").strip()
+    # A lone "#" at the very end marks a design reference; "#frag#" or "##" are just fragments.
+    marked = s.endswith("#") and s.index("#") == len(s) - 1
+    if marked:
+        s = s[:-1]
     if not s:
         return None
     if not _SCHEME_RE.match(s):
@@ -112,7 +127,23 @@ def normalize_url(raw: str) -> str | None:
         kept.sort(key=lambda kv: keep.index(kv[0]))
         if kept:
             key += "?" + urlencode(kept)
-    return key
+    return key + DESIGN_MARK if marked else key
+
+
+def is_design_reference(key: str) -> bool:
+    """True for the key of a "#"-marked link."""
+    return key.endswith(DESIGN_MARK)
+
+
+def with_design_mark(raw: str, following: str) -> str:
+    """``raw``, with the "#" mark put back when it is the text right after the link.
+
+    ``following`` is whatever comes after the link in the message. Links that already hold a "#"
+    are left alone: Telegram kept theirs inside the link.
+    """
+    if "#" not in raw and _MARK_AFTER_RE.match(following or ""):
+        return raw + DESIGN_MARK
+    return raw
 
 
 def clickable_url(raw: str) -> str:

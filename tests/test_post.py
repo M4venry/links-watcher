@@ -361,10 +361,10 @@ def test_text_from_stdin(tg, monkeypatch, capsys):
 
 def test_duplicate_link_is_refused_with_the_earlier_posts(run, tg, store):
     store.save_message(CHAT_ID, 10, 7, {"example.com/a": "https://example.com/a"}, [], 1)
-    store.save_message(CHAT_ID, 20, None, {"example.com/a": "example.com/a"}, [], 2)
+    store.save_message(CHAT_ID, 20, 8, {"example.com/a": "example.com/a"}, [], 2)
     code, out, err = run("fresh https://new.com/x and old https://www.example.com/a/?utm=1")
     assert code == 3 and out == ""
-    assert f"{LINK}/7/10" in err and f"{LINK}/20" in err
+    assert f"{LINK}/7/10" in err and f"{LINK}/8/20" in err
     assert "new.com" not in err.split("links:")[0]  # only the repeated link is reported
     assert tg.requests == []
     assert not store.has_message(CHAT_ID, 21)
@@ -397,6 +397,83 @@ def test_repeat_only_telegram_noticed_is_flagged_after_sending(run, tg, store):
     code, out, err = run(text)
     assert code == 0 and out == f"{LINK}/101/31\n"
     assert "repeats a link not spotted before sending" in err
+
+
+# --- General, ignored topics, design references --------------------------
+
+
+def test_copy_in_general_does_not_count(run, tg, store):
+    store.save_message(CHAT_ID, 10, None, {"example.com/a": "https://example.com/a"}, [], 1)  # General
+    store.save_message(CHAT_ID, 11, 1, {"example.com/a": "https://example.com/a"}, [], 1)  # General, by id
+    code, _, err = run("https://example.com/a", "--dry-run")
+    assert code == 0 and "links: 1 (0 of them #-marked design references, 0 already posted)" in err
+
+
+def test_copy_in_an_ignored_topic_does_not_count(run, tg, store, monkeypatch):
+    store.save_message(CHAT_ID, 10, 9, {"example.com/a": "https://example.com/a"}, ["#hidden"], 1)
+    assert run("https://example.com/a", "--dry-run")[0] == 3
+    monkeypatch.setenv("IGNORED_TOPIC_IDS", "9, 24")
+    code, _, err = run("https://example.com/a #hidden", "--dry-run")
+    assert code == 0 and "new hashtags: #hidden" in err
+    assert "(0 posts tracked" in err
+
+
+def test_posting_into_an_ignored_topic_checks_nothing(run, tg, store, monkeypatch):
+    monkeypatch.setenv("IGNORED_TOPIC_IDS", "55")
+    store.save_message(CHAT_ID, 10, 7, {"example.com/a": "https://example.com/a"}, [], 1)
+    text = "https://example.com/a #tag"
+    tg.script.append(ok(tg_message(60, text, topic=55, entities=[("url", "https://example.com/a"), ("hashtag", "#tag")])))
+    code, out, err = run(text, "--topic", "55", tier=None)
+    assert code == 0 and out == f"{LINK}/55/60\n"
+    assert "ignored topic" in err and "new hashtags: none" in err
+    assert store.message_links(CHAT_ID, 60) == ["example.com/a"]  # kept, but invisible...
+    store.ignored_topics = frozenset({55})  # ...to anything that honours the list, as the bot does
+    assert store.link_candidates(CHAT_ID, "example.com/a", 99) == [MessageRef(10, 7)]
+    assert store.all_message_ids(CHAT_ID) == [10]
+
+
+def test_posting_into_general_checks_nothing(run, tg, store):
+    store.save_message(CHAT_ID, 10, 7, {"example.com/a": "https://example.com/a"}, [], 1)
+    code, _, err = run("https://example.com/a", "--topic", "1", "--dry-run", tier=None)
+    assert code == 0 and "General: links and hashtags are not checked" in err
+
+
+def test_bad_ignored_topic_ids_send_nothing(run, tg, monkeypatch):
+    monkeypatch.setenv("IGNORED_TOPIC_IDS", "nine")
+    code, out, err = run("hello")
+    assert code == 1 and out == "" and "IGNORED_TOPIC_IDS" in err
+    assert tg.requests == []
+
+
+def test_extract_from_text_keeps_design_marks():
+    text = "Refs: https://example.com/# and https://b.com#, then c.io#. Not d.com/#top or e.com #tag"
+    urls, tags = post.extract_from_text(text)
+    assert urls == ["https://example.com/#", "https://b.com#", "c.io#", "d.com/#top", "e.com"]
+    assert tags == ["#tag"]
+
+
+def test_design_reference_is_only_a_duplicate_of_another_one(run, tg, store):
+    store.save_message(CHAT_ID, 10, 7, {"example.com": "https://example.com/"}, [], 1)
+    code, _, err = run("ref https://example.com/#", "--dry-run")
+    assert code == 0 and "links: 1 (1 of them #-marked design references, 0 already posted)" in err
+
+    store.save_message(CHAT_ID, 11, 7, {"example.com#": "https://example.com/#"}, [], 1)
+    code, out, err = run("ref https://example.com#", "--dry-run")
+    assert code == 3 and out == ""
+    assert "design reference already posted" in err and f"{LINK}/7/11" in err and f"{LINK}/7/10" not in err
+    assert run("plain https://example.com", "--dry-run")[0] == 3  # the plain link still repeats message 10
+
+
+def test_sent_design_reference_is_recorded_with_its_mark(run, tg, store):
+    # Telegram ends the link before the "#": the entity is "https://example.com", the mark is plain text.
+    text = "ref https://example.com# and https://b.com/#"
+    tg.script.append(ok(tg_message(70, text, entities=[("url", "https://example.com"), ("url", "https://b.com/#")])))
+    assert run(text)[0] == 0
+    assert store.message_links(CHAT_ID, 70) == ["example.com#", "b.com#"]
+    assert [row[0] for row in store.db.execute("SELECT raw_url FROM links ORDER BY rowid")] == [
+        "https://example.com#",
+        "https://b.com/#",
+    ]
 
 
 # --- limits and failures -------------------------------------------------

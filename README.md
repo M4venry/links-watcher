@@ -17,8 +17,8 @@ The bot fills in Telegram's `/` command menu on startup, so no BotFather setup i
 | Command | What it does |
 |---|---|
 | `/help` | List the commands. |
-| `/scan_links` | List every link currently posted more than once, with a link to each copy. |
-| `/scan_general_links` | Same, but only in the General topic. |
+| `/repeated_links` | List every link currently posted more than once in the topics, with a link to each copy. |
+| `/general_repeated_links` | Same, but only among the posts of the General topic. |
 | `/scan_everything` | Re-read all chat exports, then check every stored post still exists and forget deleted ones. |
 | `/hashtags` | List all hashtags used, alphabetically, with post counts. |
 | `/hashtag_links` | List each hashtag with the actual web links posted under it. |
@@ -33,9 +33,46 @@ scan never looks stuck; when it ends the same message becomes the result, or
 `Scan failed, please try again.` if it raised. Start and end are logged too
 (`Scan of chat ... started/done in ...`).
 
-The **General** topic is excluded from hashtag checks: tags posted there are never flagged
-and don't count as uses, so a tag listed there still counts as new the first time it's used
-in a topic. Repeated links *are* flagged in General.
+## What is left out
+
+**The General topic** is for discussion, not posts, so nothing in it is checked. A link or
+hashtag posted there is never flagged, and never counts as an earlier copy or an earlier use:
+a link first dropped in General and later posted in a topic is not a repeat, and a tag listed
+in General is still new the first time a topic uses it. `/general_repeated_links` is the one
+place General's posts are compared, with each other only. (A group without topics has no
+General; everything in it is checked.)
+
+**Ignored topics.** Topics listed in `IGNORED_TOPIC_IDS` are invisible to the bot: no replies
+there, their posts never count as an earlier copy or use, and every command leaves them out
+(so does the duplicate check of `links-watcher post`). This also covers what was stored before
+the topic was put on the list. The posts are still kept in the database, only skipped, so
+taking a topic off the list brings them back. A topic's id is the number before the message id
+in a link to any of its messages (`https://t.me/c/<chat>/<topic id>/<message id>`); General is `1`.
+
+## Design references (links ending in `#`)
+
+Append a bare `#` to a link to post a site as a design reference: `https://example.com/#` or
+`https://example.com#`. Marked links live in a world of their own:
+
+- a marked link is never a repeat of the plain one (`example.com#` vs `example.com`), and the
+  other way round;
+- marked links repeat each other, by the usual comparison rules, with the usual reply, and
+  the listing commands show them as separate entries (with the `#`).
+
+Only a lone `#` at the very end is the mark. A real fragment (`example.com/#pricing`,
+`example.com/#/route`) is ignored as before, and so is a hashtag after a space
+(`example.com #design`). The `#` may be followed by sentence punctuation (`example.com#.`).
+
+Editing a message to add or remove the `#` moves the link between the two worlds at once: its
+own reply is added, changed or removed, and so are the replies on later posts that pointed at it.
+
+*Marked links posted before this feature existed.* Telegram keeps the `#` inside the link
+when the link has a path (`example.com/#`) and leaves it outside when it doesn't
+(`example.com#`). Old posts of the first kind are fixed automatically, once, when the new
+version first starts. Old posts of the second kind were stored without the `#`, so they stay
+plain links until the message is edited (any edit will do), or until a chat export containing
+them is read for the first time. `/scan_everything` does not fix them: it only re-reads exports
+it has already seen, and then never touches what the bot knows.
 
 ## How links are compared
 
@@ -43,6 +80,8 @@ Two links count as the same when they have the same **site + path**. Ignored: sc
 `www.`/`m.`/`mobile.` prefixes, trailing `/`, `#fragment`, `?query string`, host case, and
 default ports. So `http://www.Example.com/blog/post/` matches `example.com/blog/post`,
 but `example.com/a` ≠ `example.com/b`.
+A lone `#` at the very end of a link is not a fragment but a mark: see
+[Design references](#design-references-links-ending-in-).
 
 **Exceptions:** on sites where the query string *is* the page id (`youtube.com/watch?v=`,
 `news.ycombinator.com/item?id=`, a few Facebook URLs, …) only that parameter is kept, and
@@ -70,6 +109,7 @@ pip/venv workflow works too.
    | `ALLOWED_CHAT_IDS` | Comma-separated chat ids the bot reacts to. Leave empty on the first run, read the id from the logs, then fill it in — otherwise the bot works in *any* group it's added to. |
    | `DB_PATH` | Where the SQLite database lives (default `data/links_watcher.db`). |
    | `RECHECK_MINUTES`, `RECHECK_DAYS` | Background re-check for deleted messages behind warnings (0 = off). |
+   | `IGNORED_TOPIC_IDS` | Comma-separated topic ids the bot must not see, e.g. `201,202` (see [What is left out](#what-is-left-out)). Empty = none. |
    | `TIER_TOPICS` | Only for [`links-watcher post`](#posting-as-the-bot-links-watcher-post): the forum topic id of each tier, e.g. `1=101,2=102,3=103`. |
 
 4. Run:
@@ -104,6 +144,8 @@ links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads 
 - **Before sending**, the links in the text are compared with the database, by the same rules as
   everywhere else. If one is already stored, nothing is sent, the earlier posts are listed and the
   exit code is 3. `--allow-duplicate` posts anyway. Hashtags no topic has used yet are listed too.
+  Copies in General or in an ignored topic don't count, `#`-marked design references are only
+  compared with each other, and a post *into* General or an ignored topic isn't checked at all.
 - **After sending**, the message is stored exactly as if the bot had seen it arrive (bots never
   receive their own messages), so the listing commands and later repeated-link warnings include it.
 - `--dry-run` does all the checks against the database but sends and stores nothing.

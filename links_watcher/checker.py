@@ -101,6 +101,9 @@ class Checker:
     Telegram never tells bots about deletions, so they're found here, lazily. A deleted message is
     forgotten, the bot's warnings replying to it are removed, and every repeated-link warning on a
     later message that shares a link with it is re-evaluated (it may have pointed at the deleted one).
+
+    ``forum``: the chat has topics. Its General topic is then for discussion, not posts: a link there
+    is never a repeat, and never the earlier copy of one.
     """
 
     def __init__(
@@ -112,9 +115,10 @@ class Checker:
         *,
         skip: int | None = None,  # message being handled right now; its warnings are synced by the caller
         pause: float = 0.0,  # seconds between API calls, for background sweeps
+        forum: bool = False,
     ):
         self.store, self.responder, self.chat_id, self.username = store, responder, chat_id, username
-        self.skip, self.pause = skip, pause
+        self.skip, self.pause, self.forum = skip, pause, forum
         self.cache: dict[int, bool] = {}
 
     async def alive(self, message_id: int) -> bool:
@@ -139,7 +143,7 @@ class Checker:
         """For each repeated link, the oldest earlier copy that still exists."""
         earliest: dict[str, MessageRef] = {}
         for key in keys:
-            for ref in self.store.link_candidates(self.chat_id, key, before_message_id):
+            for ref in self.store.link_candidates(self.chat_id, key, before_message_id, topics_only=self.forum):
                 if await self.alive(ref.message_id):
                     earliest[key] = ref
                     break
@@ -163,7 +167,10 @@ class Checker:
         """Bring an already-posted repeated-link warning up to date (edit it, or remove it)."""
         if source == self.skip or "link" not in self.store.get_warnings(self.chat_id, source):
             return
-        refs = await self.repeated_refs(self.store.message_links(self.chat_id, source), source)
+        # A warning from before General stopped being checked: nothing there is a repeat any more.
+        in_general = self.forum and self.store.message_topic(self.chat_id, source) in (None, GENERAL_TOPIC_ID)
+        keys = [] if in_general else self.store.message_links(self.chat_id, source)
+        refs = await self.repeated_refs(keys, source)
         current = self.store.get_warnings(self.chat_id, source).get("link")  # re-read: checks may have changed it
         if current is None:
             return
@@ -214,7 +221,7 @@ async def scan_repeats(
     """
     if general and not forum:
         return [NO_TOPICS_TEXT]
-    checker = Checker(store, responder, chat_id, username)
+    checker = Checker(store, responder, chat_id, username, forum=forum)
     where = ("general" if general else "topics") if forum else None
     repeated = store.repeated_links(chat_id, where=where)
     progress = _Progress(sum(len(refs) for _, refs in repeated), on_progress)
@@ -254,7 +261,7 @@ async def list_hashtags(
     """
     groups = store.all_hashtags(chat_id, topics_only=forum)
     if mode != "counts":
-        checker = Checker(store, responder, chat_id, username)
+        checker = Checker(store, responder, chat_id, username, forum=forum)
         progress = _Progress(sum(len(refs) for _, refs in groups), on_progress)
         checked: list[tuple[str, list[MessageRef]]] = []
         for tag, refs in groups:
@@ -326,6 +333,7 @@ async def sweep_all(
     pause: float = 0.0,
     lock: asyncio.Lock | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    forum: bool = False,
 ) -> tuple[int, int]:
     """Confirm every stored post in a chat still exists; forget the deleted ones.
 
@@ -334,7 +342,7 @@ async def sweep_all(
     aren't blocked while the (slow) Telegram calls happen; ``pause`` spaces those calls out.
     ``on_progress(done, total)`` is called after each post, so a caller can show how far it got.
     """
-    checker = Checker(store, responder, chat_id, username)
+    checker = Checker(store, responder, chat_id, username, forum=forum)
     guard = lock or contextlib.nullcontext()
     message_ids = store.all_message_ids(chat_id)
     for done, message_id in enumerate(message_ids, 1):
@@ -356,6 +364,7 @@ async def recheck(
     *,
     lock: asyncio.Lock | None = None,
     pause: float = 0.0,
+    forum: bool = False,
 ) -> None:
     """Background sweep over warnings on messages posted since ``since``.
 
@@ -363,7 +372,7 @@ async def recheck(
     too), and an earlier copy a repeated-link warning points at that was deleted (the warning is
     re-pointed at the next-oldest copy, or removed).
     """
-    checker = Checker(store, responder, chat_id, username, pause=pause)
+    checker = Checker(store, responder, chat_id, username, pause=pause, forum=forum)
     guard = lock or contextlib.nullcontext()
     for source, kind in store.recent_warnings(chat_id, since):
         async with guard:
@@ -376,6 +385,12 @@ async def recheck(
 async def handle(store: Store, responder: Responder, msg: Incoming) -> None:
     """Process a new or edited message: check history, save it, sync warnings."""
     keys, tags = normalize_all(msg.urls, msg.hashtags)
+    if store.is_ignored(msg.thread_id):
+        # An ignored topic is invisible: nothing is checked or answered. Its posts are still kept
+        # (every lookup skips them), so that taking the topic off the list brings them back.
+        if keys or tags or store.has_message(msg.chat_id, msg.message_id):
+            store.save_message(msg.chat_id, msg.message_id, msg.thread_id, keys, tags, msg.created_at)
+        return
     existing = store.get_warnings(msg.chat_id, msg.message_id)
     if not keys and not tags and not existing and not store.has_message(msg.chat_id, msg.message_id):
         return  # nothing to check, nothing to clean up
@@ -386,10 +401,11 @@ async def handle(store: Store, responder: Responder, msg: Incoming) -> None:
         "hashtag": set(store.message_hashtags(msg.chat_id, msg.message_id)),
     }
 
-    checker = Checker(store, responder, msg.chat_id, msg.chat_username, skip=msg.message_id)
-    earliest = await checker.earliest_copies(keys, msg.message_id)
+    checker = Checker(store, responder, msg.chat_id, msg.chat_username, skip=msg.message_id, forum=msg.forum)
+    # The General topic is for discussion: its links are never repeats and its hashtags never new,
+    # and neither makes a link or a tag known to the topics.
+    earliest = {} if msg.in_general else await checker.earliest_copies(keys, msg.message_id)
     repeated = list(dict.fromkeys(earliest.values()))
-    # The General topic is for discussion: its hashtags are never new, and don't make a tag known.
     new_tags = (
         []
         if msg.in_general
@@ -397,6 +413,11 @@ async def handle(store: Store, responder: Responder, msg: Incoming) -> None:
     )
 
     store.save_message(msg.chat_id, msg.message_id, msg.thread_id, keys, tags, msg.created_at)
+    # An edit that took a link away (or turned it into, or out of, a design reference) may leave
+    # the warnings of later messages pointing here: bring those up to date.
+    dropped = sorted(before["link"] - set(keys))
+    for source in store.link_warning_sources(msg.chat_id, dropped, msg.message_id):
+        await checker.resync_link_warning(source)
 
     desired: dict[str, str | None] = {"link": None, "hashtag": None}
     if repeated:

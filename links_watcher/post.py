@@ -7,7 +7,9 @@ Bots never receive their own messages, so a message sent here is also stored exa
 bot had seen it arrive: the listing commands and later repeated-link checks include it.
 
 Before sending, the text's links are compared with the database. A link that is already stored
-stops the post (exit 3) unless ``--allow-duplicate`` is given.
+stops the post (exit 3) unless ``--allow-duplicate`` is given. The bot's own rules apply: posts in
+General and in ignored topics don't count as copies, nothing is compared when posting *into* one
+of those, and "#"-marked design references are only compared with each other.
 
 Output: stdout carries one line and only on success, the t.me link of the new message. Everything
 else goes to stderr. Exit codes:
@@ -20,7 +22,7 @@ else goes to stderr. Exit codes:
     5  unknown: the connection failed mid-request, the message may or may not be there
 
 Configuration comes from the environment, the same variables the bot uses (BOT_TOKEN,
-ALLOWED_CHAT_IDS, DB_PATH) plus TIER_TOPICS. A ``.env`` file in the current folder fills in
+ALLOWED_CHAT_IDS, DB_PATH, IGNORED_TOPIC_IDS) plus TIER_TOPICS. A ``.env`` file in the current folder fills in
 whatever the environment doesn't set.
 
 Deliberately uses only the standard library for HTTP: this runs next to the live bot on a small
@@ -43,6 +45,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .checker import message_link, normalize_all
+from .normalize import is_design_reference, with_design_mark
 from .store import GENERAL_TOPIC_ID, MessageRef, Store
 
 API_URL = "https://api.telegram.org/bot{token}/{method}"
@@ -107,6 +110,14 @@ def single_chat_id(raw: str) -> int:
     if len(ids) != 1:
         raise PostError(f"ALLOWED_CHAT_IDS must hold exactly one chat id to post to (it holds {len(ids)})")
     return ids[0]
+
+
+def parse_ignored_topics(raw: str) -> set[int]:
+    """IGNORED_TOPIC_IDS, as the bot reads it: comma-separated topic ids."""
+    try:
+        return {int(part) for part in raw.replace(" ", "").split(",") if part}
+    except ValueError:
+        raise PostError("IGNORED_TOPIC_IDS must be a comma-separated list of numeric topic ids") from None
 
 
 def parse_tier_topics(raw: str) -> dict[int, int]:
@@ -201,9 +212,11 @@ def extract_from_message(message: Mapping) -> tuple[list[str], list[str]]:
     urls: list[str] = []
     hashtags: list[str] = []
     for entity in sorted(message.get("entities") or [], key=lambda e: e["offset"]):
-        chunk = data[entity["offset"] * 2 : (entity["offset"] + entity["length"]) * 2].decode("utf-16-le")
+        end = (entity["offset"] + entity["length"]) * 2
+        chunk = data[entity["offset"] * 2 : end].decode("utf-16-le")
         if entity["type"] == "url":
-            urls.append(chunk)
+            # Telegram leaves a lone "#" out of the link; it marks a design reference.
+            urls.append(with_design_mark(chunk, data[end:].decode("utf-16-le")))
         elif entity["type"] == "text_link" and entity.get("url"):
             urls.append(entity["url"])
         elif entity["type"] == "hashtag":
@@ -217,8 +230,12 @@ _ANY_MESSAGE = sys.maxsize  # "before this id" bound that matches every stored m
 
 
 def stored_copies(store: Store, chat_id: int, keys: Mapping[str, str]) -> dict[str, list[MessageRef]]:
-    """For each link already in the database: the messages holding it, oldest first."""
-    found = {key: store.link_candidates(chat_id, key, _ANY_MESSAGE) for key in keys}
+    """For each link already in the database: the topic posts holding it, oldest first.
+
+    As for the bot, copies in General or in an ignored topic don't count (the target chat has
+    topics, or there would be no topic to post to).
+    """
+    found = {key: store.link_candidates(chat_id, key, _ANY_MESSAGE, topics_only=True) for key in keys}
     return {key: refs for key, refs in found.items() if refs}
 
 
@@ -344,13 +361,19 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
         raise PostError(f"no database at {db_path}; run this where the bot's database is (check DB_PATH)")
     text = read_text(args.text_file)
 
-    store = Store(db_path)
+    ignored_topics = parse_ignored_topics(config.get("IGNORED_TOPIC_IDS", ""))
+    store = Store(db_path, ignored_topics)
     try:
         say(f"database {db_path} ({len(store.all_message_ids(chat_id))} posts tracked for this chat)")
         keys, tags = normalize_all(*extract_from_text(text))
-        copies = stored_copies(store, chat_id, keys)
+        # What the bot wouldn't check on arrival isn't checked here either.
+        unchecked = topic == GENERAL_TOPIC_ID or store.is_ignored(topic)
+        if unchecked:
+            say(f"{'General' if topic == GENERAL_TOPIC_ID else 'an ignored topic'}: links and hashtags are not checked")
+        copies = {} if unchecked else stored_copies(store, chat_id, keys)
         for key, refs in copies.items():
-            say(f"link already posted: {keys[key]}")
+            kind = "design reference" if is_design_reference(key) else "link"
+            say(f"{kind} already posted: {keys[key]}")
             for ref in refs:
                 say(f"  earlier post: {message_link(chat_id, None, ref)}")
         if copies and not args.allow_duplicate:
@@ -358,8 +381,9 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 f"refused, {len(copies)} link(s) already posted; nothing sent (--allow-duplicate overrides)",
                 EXIT_DUPLICATE,
             )
-        fresh = [] if topic == GENERAL_TOPIC_ID else new_hashtags(store, chat_id, tags)
-        say(f"links: {len(keys)} ({len(copies)} already posted)")
+        fresh = [] if unchecked else new_hashtags(store, chat_id, tags)
+        marked = sum(map(is_design_reference, keys))
+        say(f"links: {len(keys)} ({marked} of them #-marked design references, {len(copies)} already posted)")
         say(f"hashtags: {' '.join(tags) or 'none'}")
         say(f"new hashtags: {' '.join(fresh) or 'none'}")
 
@@ -385,7 +409,7 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
             say(f"warning: asked for {where}, but Telegram filed the message under topic {thread_id}")
         # Telegram's own link detection is what got recorded; say so if it saw a repeat we didn't.
         with contextlib.suppress(sqlite3.Error):
-            late = stored_copies(store, chat_id, normalize_all(*extract_from_message(message))[0])
+            late = {} if unchecked else stored_copies(store, chat_id, normalize_all(*extract_from_message(message))[0])
             for key, refs in late.items():
                 if key not in keys and len(refs) > 1:
                     say(f"warning: the sent message repeats a link not spotted before sending: {key}")

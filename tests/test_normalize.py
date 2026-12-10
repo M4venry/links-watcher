@@ -1,6 +1,12 @@
 import pytest
 
-from links_watcher.normalize import clickable_url, normalize_hashtag, normalize_url
+from links_watcher.normalize import (
+    clickable_url,
+    is_design_reference,
+    normalize_hashtag,
+    normalize_url,
+    with_design_mark,
+)
 
 SAME_AS_ROOT = [
     "http://example.com",
@@ -10,7 +16,6 @@ SAME_AS_ROOT = [
     "example.com",
     "example.com/",
     "https://EXAMPLE.com/",
-    "https://example.com/#",
     "https://example.com/#section",
     "https://example.com?utm_source=x",
     "https://www.example.com/?a=1#b",
@@ -30,7 +35,6 @@ SAME_AS_PATH = [
     "https://example.com/blog/post",
     "http://www.example.com/blog/post/",
     "example.com/blog/post#comments",
-    "example.com/blog/post/#",
     "https://example.com/blog/post?ref=tg&utm=1",
     "https://example.com//blog//post",
     "https://example.com/blog/%70ost",  # %70 == 'p'
@@ -122,3 +126,57 @@ def test_hashtags():
     assert normalize_hashtag("#foo@somebot") == "#foo"
     assert normalize_hashtag("#") is None
     assert normalize_hashtag("#قراءة") == "#قراءة"
+
+
+# --- design references ("#"-marked links) --------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://example.com/#", "https://example.com#", "example.com#", "http://www.EXAMPLE.com/#", "example.com/?utm=1#"],
+)
+def test_bare_trailing_hash_marks_a_design_reference(url):
+    assert normalize_url(url) == "example.com#"
+    assert is_design_reference(normalize_url(url))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/#section",
+        "https://example.com/#/route",
+        "https://example.com/#!/route",
+        "https://example.com/##",
+        "https://example.com/#a#",
+    ],
+)
+def test_real_fragments_are_not_marks(url):
+    assert normalize_url(url) == "example.com"
+    assert not is_design_reference(normalize_url(url))
+
+
+def test_marked_and_unmarked_links_never_share_a_key():
+    assert normalize_url("example.com/blog/post/#") == "example.com/blog/post#"
+    assert normalize_url("example.com/blog/post/#") != normalize_url("example.com/blog/post/")
+    assert normalize_url("youtu.be/dQw4w9WgXcQ#") == "youtube.com/watch?v=dQw4w9WgXcQ#"
+    assert normalize_url("#") is None
+
+
+@pytest.mark.parametrize("following", ["#", "# and more", "#\nnext line", "#.", "#, then", "#)", "#!"])
+def test_mark_left_outside_the_link_is_put_back(following):
+    # Telegram: "http://test.com#" -> link "http://test.com", then "#" as plain text.
+    assert with_design_mark("https://example.com", following) == "https://example.com#"
+
+
+@pytest.mark.parametrize("following", ["", " #hashtag", " # spaced", "#section", "#/route", "#!/route", "##", "x#"])
+def test_other_text_after_a_link_is_not_a_mark(following):
+    assert with_design_mark("https://example.com", following) == "https://example.com"
+
+
+def test_link_that_already_holds_a_hash_is_left_alone():
+    assert with_design_mark("https://example.com/#", "#") == "https://example.com/#"
+    assert with_design_mark("https://example.com/#section", "#") == "https://example.com/#section"
+
+
+def test_marked_link_stays_clickable():
+    assert clickable_url("example.com#") == "https://example.com#"
