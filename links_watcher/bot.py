@@ -179,6 +179,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 SCANNING_TEXT = "Scanning..."
 SCAN_FAILED_TEXT = "Scan failed, please try again."
+SCAN_CANCELLED_TEXT = "Scan cancelled."
 # How often the "Scanning..." message is refreshed; a full scan can take many minutes.
 SCAN_TICK = 10.0
 
@@ -228,6 +229,9 @@ async def run_scan(
     The existence checks behind a scan take a while; this shows the command was received, and a
     ticker keeps editing the placeholder with the elapsed time (plus ``detail()``, when the scan can
     report progress) so a slow scan never looks stuck. Further pages are sent as new replies.
+
+    If the task running this is cancelled, the ticker stops and the placeholder becomes
+    "Scan cancelled.", so no progress message is left behind looking alive.
     """
     log.info("Scan of chat %s started", chat_id)
     placeholder = await responder.reply(SCANNING_TEXT)
@@ -249,6 +253,12 @@ async def run_scan(
     ticks = asyncio.create_task(ticker())
     try:
         texts = await scan()
+    except asyncio.CancelledError:
+        await _cancel(ticks)
+        log.info("Scan of chat %s cancelled after %s", chat_id, _duration(time.monotonic() - started))
+        with contextlib.suppress(Exception):
+            await responder.edit(chat_id, placeholder, SCAN_CANCELLED_TEXT)
+        raise
     except Exception:
         await _cancel(ticks)
         log.exception("Scan of chat %s failed after %s", chat_id, _duration(time.monotonic() - started))
@@ -339,10 +349,33 @@ async def on_hashtag_channel_links(update: Update, context: ContextTypes.DEFAULT
 
 
 async def on_scan_everything(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/scan_everything: rebuild from the chat exports, then verify every stored post still exists."""
+    """/scan_everything: rebuild from the chat exports, then verify every stored post still exists.
+
+    Sent again while a full scan of the same chat is running, it cancels that one and starts over
+    from the beginning. (The handler is registered with ``block=False``, so it runs as a task of
+    its own: the bot keeps handling messages meanwhile, this command included.)
+    """
     message = update.effective_message
     if not message or not _allowed(context, message.chat.id):
         return
+    # One full scan per chat. The newest command wins: it cancels every scan that is running or
+    # still starting, and waits until they have let go of the lock before it begins.
+    scans: set[asyncio.Task] = context.bot_data.setdefault("full_scans", {}).setdefault(message.chat.id, set())
+    me = asyncio.current_task()
+    earlier = set(scans)
+    scans.add(me)
+    try:
+        if earlier:
+            log.info("Full scan of chat %s requested again: cancelling the running one", message.chat.id)
+            for task in earlier:
+                task.cancel()
+            await asyncio.wait(earlier)
+        await _scan_everything(message, context)
+    finally:
+        scans.discard(me)
+
+
+async def _scan_everything(message: Message, context: ContextTypes.DEFAULT_TYPE) -> None:
     responder = TelegramResponder(context.bot, message)
     chat = message.chat
     store: Store = context.bot_data["store"]
@@ -379,7 +412,10 @@ COMMANDS = [
         "general_repeated_links",
         "List every link posted more than once in General, with a link to each copy",
     ),
-    ("scan_everything", "Rebuild from the chat exports and check every stored post still exists"),
+    (
+        "scan_everything",
+        "Rebuild from the chat exports and check every stored post still exists; sent again, it starts over",
+    ),
     ("hashtags", "List every hashtag used in the topics, with how many posts use it"),
     ("hashtag_links", "List every hashtag with the web links posted under it"),
     ("hashtag_channel_links", "List every hashtag used in the topics, with a link to each post"),
@@ -663,8 +699,12 @@ def build_app(
             "general_repeated_links", on_general_repeated_links, filters=groups & filters.UpdateType.MESSAGE
         )
     )
+    # Not blocking: a full scan takes many minutes, and the bot handles one blocking update at a
+    # time. This way it keeps answering messages meanwhile, and sees a second /scan_everything.
     app.add_handler(
-        CommandHandler("scan_everything", on_scan_everything, filters=groups & filters.UpdateType.MESSAGE)
+        CommandHandler(
+            "scan_everything", on_scan_everything, filters=groups & filters.UpdateType.MESSAGE, block=False
+        )
     )
     app.add_handler(CommandHandler("hashtags", on_hashtags, filters=groups & filters.UpdateType.MESSAGE))
     app.add_handler(

@@ -23,7 +23,7 @@ The bot fills in Telegram's `/` command menu on startup, so no BotFather setup i
 | `/help` | List the commands. |
 | `/repeated_links` | List every link currently posted more than once in the topics, with a link to each copy. |
 | `/general_repeated_links` | Same, but only among the posts of the General topic. |
-| `/scan_everything` | Re-read all chat exports, then check every stored post still exists and forget deleted ones. |
+| `/scan_everything` | Re-read all chat exports, then check every stored post still exists and forget deleted ones. Sent again while it runs, it cancels that scan and starts over. |
 | `/hashtags` | List all hashtags used, alphabetically, with post counts. |
 | `/hashtag_links` | List each hashtag with the actual web links posted under it. |
 | `/hashtag_channel_links` | Same, with links to the Telegram posts instead. |
@@ -39,6 +39,19 @@ posts were checked and the elapsed time (`Scanning... 120/340 posts checked · 2
 scan never looks stuck; when it ends the same message becomes the result, or
 `Scan failed, please try again.` if it raised. Start and end are logged too
 (`Scan of chat ... started/done in ...`).
+
+**Sending `/scan_everything` again while one is running restarts it.** The running scan is
+cancelled: it stops checking posts, its progress message becomes `Scan cancelled.` and it posts
+no result. Then a new scan starts from the beginning, with a new `Scanning...` message. However
+often the command is sent, one scan is left running, the latest. Nothing is left half done: a
+scan is stopped between two posts, and a deleted post it was in the middle of forgetting is
+finished first. Anyone who may use the command may restart it.
+
+A full scan runs in the background, so the bot keeps answering messages during it. The listing
+commands do not: the bot handles them one at a time, so while one of them is scanning, anything
+sent (messages, another listing command, `/scan_everything`) waits until it has finished and is
+handled then. A `/scan_everything` sent during a listing scan therefore starts after it, and
+cancels nothing.
 
 ## What is left out
 
