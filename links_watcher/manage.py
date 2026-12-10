@@ -271,6 +271,7 @@ def record_edit(session: Session, ref: Ref, topic: int | None, text: str, messag
 def apply_edit(session: Session, ref: Ref, checked: Checked, note: Callable[[str], None]) -> None:
     """Replace a message's text at Telegram, then record it and print its link."""
     store, chat_id = session.store, session.chat_id
+    link = session.link(ref)  # worked out first: once the edit is made, it must reach stdout whatever happens
     payload: dict = {
         "chat_id": chat_id,
         "message_id": ref.message_id,
@@ -295,13 +296,12 @@ def apply_edit(session: Session, ref: Ref, checked: Checked, note: Callable[[str
     try:
         record_edit(session, ref, topic, checked.text, message)
     except Exception as err:
-        out(session.link(ref))
+        out(link)
         raise PostError(
             f"EDITED message {ref.message_id}, but recording it failed ({type(err).__name__}: {err}); "
             "run the same edit again to record it",
             EXIT_NOT_RECORDED,
         ) from None
-    link = session.link(ref)
     # A link the edit took away may leave the warnings of later posts pointing here.
     try:
         dropped = sorted(set(before) - set(store.message_links(chat_id, ref.message_id)))
@@ -314,7 +314,7 @@ def apply_edit(session: Session, ref: Ref, checked: Checked, note: Callable[[str
     if message is not None:
         post.late_warnings(store, chat_id, message, checked, note)
     note(f"edited and recorded message {ref.message_id}")
-    out(link)
+    out(session.link(ref))
 
 
 def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
