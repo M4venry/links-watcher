@@ -9,9 +9,9 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Literal, Protocol
+from typing import Callable, Collection, Iterable, Literal, Protocol
 
-from .normalize import clickable_url, normalize_hashtag, normalize_url
+from .normalize import clickable_url, is_design_reference, normalize_hashtag, normalize_url
 from .store import GENERAL_TOPIC_ID, MessageRef, Store, Warning
 
 log = logging.getLogger("links_watcher")
@@ -30,7 +30,18 @@ HASHTAG_LINKS_HEADER = "Hashtag links"
 # What a hashtag listing shows: just the post count, links to the posts, or the web links in them.
 HashtagMode = Literal["counts", "posts", "urls"]
 # Shown instead when a stale warning can't be deleted (bots can't delete messages older than 48h).
-RETRACTED_TEXT = {"link": "No longer a repeated link.", "hashtag": "No longer a new hashtag."}
+RETRACTED_TEXT = {
+    "link": "No longer a repeated link.",
+    "hashtag": "No longer a new hashtag.",
+    "mark": 'No link ending in "#" here any more.',
+}
+# A "#"-marked link (a design reference) posted in a tier topic, where those don't belong.
+MARK_TEXT = 'Link ending in "#" found!'
+MARK_ADVICE = (
+    'A "#" at the end marks a design reference, and those don\'t belong in this topic. '
+    'If the "#" got there by accident (it often comes along when copying from a browser), '
+    "edit the message and remove it. Otherwise please post the link where design references go."
+)
 MAX_REPLY_LEN = 4000  # Telegram allows 4096 (UTF-16 units); leave headroom
 
 
@@ -86,6 +97,16 @@ def message_link(chat_id: int, username: str | None, ref: MessageRef) -> str:
 
 def repeated_text(chat_id: int, username: str | None, refs: list[MessageRef]) -> str:
     return REPEATED_TEXT + "\n" + "\n".join(message_link(chat_id, username, r) for r in refs)
+
+
+def marked_links(keys: dict[str, str]) -> dict[str, str]:
+    """The "#"-marked links (design references) among a message's links, as key -> raw url."""
+    return {key: raw for key, raw in keys.items() if is_design_reference(key)}
+
+
+def mark_text(marked: dict[str, str]) -> str:
+    """The reply to a "#"-marked link in a tier topic: which link(s), and what to do about it."""
+    return MARK_TEXT + "\n" + "\n".join(clickable_url(raw) for raw in marked.values()) + "\n\n" + MARK_ADVICE
 
 
 async def retract(store: Store, responder: Responder, chat_id: int, source: int, kind: str, warning: Warning) -> None:
@@ -382,8 +403,14 @@ async def recheck(
                 await checker.resync_link_warning(source)
 
 
-async def handle(store: Store, responder: Responder, msg: Incoming) -> None:
-    """Process a new or edited message: check history, save it, sync warnings."""
+async def handle(
+    store: Store, responder: Responder, msg: Incoming, *, tier_topics: Collection[int] = ()
+) -> None:
+    """Process a new or edited message: check history, save it, sync warnings.
+
+    ``tier_topics``: the topics where a "#"-marked link (a design reference) is out of place and
+    gets a reply saying so.
+    """
     keys, tags = normalize_all(msg.urls, msg.hashtags)
     if store.is_ignored(msg.thread_id):
         # An ignored topic is invisible: nothing is checked or answered. Its posts are still kept
@@ -419,16 +446,21 @@ async def handle(store: Store, responder: Responder, msg: Incoming) -> None:
     for source in store.link_warning_sources(msg.chat_id, dropped, msg.message_id):
         await checker.resync_link_warning(source)
 
-    desired: dict[str, str | None] = {"link": None, "hashtag": None}
+    marked = marked_links(keys) if msg.thread_id in tier_topics else {}
+
+    desired: dict[str, str | None] = {"link": None, "hashtag": None, "mark": None}
     if repeated:
         desired["link"] = repeated_text(msg.chat_id, msg.chat_username, repeated)
     if new_tags:
         desired["hashtag"] = NEW_HASHTAG_TEXT
-    # Did this edit add a repeated link / new hashtag the message didn't have before?
-    # (Always true for a new message, since it had nothing before.)
+    if marked:
+        desired["mark"] = mark_text(marked)
+    # Did this edit add a repeated link / new hashtag / "#"-marked link the message didn't have
+    # before? (Always true for a new message, since it had nothing before.)
     added = {
         "link": not set(earliest) <= before["link"],
         "hashtag": not set(new_tags) <= before["hashtag"],
+        "mark": not set(marked) <= before["link"],
     }
 
     for kind, text in desired.items():

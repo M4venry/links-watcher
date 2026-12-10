@@ -40,7 +40,7 @@ CREATE INDEX IF NOT EXISTS hashtags_by_message ON hashtags (chat_id, message_id)
 CREATE TABLE IF NOT EXISTS warnings (
     chat_id             INTEGER NOT NULL,
     source_message_id   INTEGER NOT NULL,
-    kind                TEXT    NOT NULL,   -- 'link' | 'hashtag'
+    kind                TEXT    NOT NULL,   -- 'link' | 'hashtag' | 'mark' (a "#"-marked link in a tier topic)
     warning_message_id  INTEGER NOT NULL,
     text                TEXT    NOT NULL,
     PRIMARY KEY (chat_id, source_message_id, kind)

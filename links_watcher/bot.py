@@ -7,7 +7,7 @@ import contextlib
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -18,6 +18,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 from .checker import HashtagMode, Incoming, handle, list_hashtags, recheck, scan_repeats, sweep_all
 from .import_export import import_archive_dir
 from .normalize import with_design_mark
+from .post import PostError, parse_tier_topics
 from .store import Store
 
 log = logging.getLogger("links_watcher")
@@ -144,7 +145,12 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not message or not _allowed(context, message.chat.id):
         return
     async with context.bot_data["lock"]:
-        await handle(context.bot_data["store"], TelegramResponder(context.bot, message), to_incoming(message))
+        await handle(
+            context.bot_data["store"],
+            TelegramResponder(context.bot, message),
+            to_incoming(message),
+            tier_topics=context.bot_data.get("tier_topics", ()),
+        )
 
 
 SCANNING_TEXT = "Scanning..."
@@ -423,6 +429,19 @@ def parse_ids(raw: str) -> set[int]:
     return {int(part) for part in raw.replace(" ", "").split(",") if part}
 
 
+def tier_topic_ids(raw: str) -> frozenset[int]:
+    """The topic ids named in TIER_TOPICS ("1=101,2=102,3=103").
+
+    The bot only uses them to flag "#"-marked links there, so a malformed value must not stop it:
+    it is logged, and nothing is flagged until it is fixed.
+    """
+    try:
+        return frozenset(parse_tier_topics(raw).values())
+    except PostError as err:
+        log.warning("%s; links ending in # are not flagged in the tier topics until this is fixed", err)
+        return frozenset()
+
+
 def build_app(
     token: str,
     store: Store,
@@ -432,6 +451,7 @@ def build_app(
     *,
     archive_dir: str = "archive",
     initial_scan: bool = False,
+    tier_topics: Collection[int] = (),
 ) -> Application:
     background: list[asyncio.Task] = []
 
@@ -454,6 +474,7 @@ def build_app(
     app.bot_data["store"] = store
     app.bot_data["allowed_chats"] = allowed_chats
     app.bot_data["archive_dir"] = archive_dir
+    app.bot_data["tier_topics"] = frozenset(tier_topics)
     app.bot_data["lock"] = asyncio.Lock()  # one handler or sweep step touches the db/warnings at a time
     groups = filters.ChatType.GROUPS
     # Registered before the catch-all so a command isn't also treated as a regular message.
@@ -498,13 +519,15 @@ def main() -> None:
     archive_dir = os.environ.get("ARCHIVE_DIR", "archive")
     allowed = parse_ids(os.environ.get("ALLOWED_CHAT_IDS", ""))
     ignored_topics = parse_ids(os.environ.get("IGNORED_TOPIC_IDS", ""))
+    tier_topics = tier_topic_ids(os.environ.get("TIER_TOPICS", ""))
     recheck_minutes = float(os.environ.get("RECHECK_MINUTES", "10"))
     recheck_days = float(os.environ.get("RECHECK_DAYS", "7"))
     if not allowed:
         log.warning("ALLOWED_CHAT_IDS is empty: the bot will work in ANY group it is added to")
     log.info(
-        "Starting, db=%s archive=%s allowed_chats=%s ignored_topics=%s",
+        "Starting, db=%s archive=%s allowed_chats=%s ignored_topics=%s tier_topics=%s",
         db_path, archive_dir, sorted(allowed) or "any", sorted(ignored_topics) or "none",
+        sorted(tier_topics) or "none",
     )
 
     store = Store(db_path, ignored_topics)
@@ -515,7 +538,7 @@ def main() -> None:
     log.info("Startup archive import: %d export(s) read, fresh database=%s", imported, fresh)
     app = build_app(
         token, store, allowed, recheck_minutes, recheck_days,
-        archive_dir=archive_dir, initial_scan=fresh,
+        archive_dir=archive_dir, initial_scan=fresh, tier_topics=tier_topics,
     )
     app.run_polling(allowed_updates=[Update.MESSAGE, Update.EDITED_MESSAGE])
 

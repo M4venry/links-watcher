@@ -116,6 +116,7 @@ def tg(monkeypatch, tmp_path, db_path):
     monkeypatch.setenv("ALLOWED_CHAT_IDS", str(CHAT_ID))
     monkeypatch.setenv("TIER_TOPICS", ",".join(f"{tier}={topic}" for tier, topic in TOPICS.items()))
     monkeypatch.setenv("DB_PATH", db_path)
+    monkeypatch.delenv("IGNORED_TOPIC_IDS", raising=False)  # whatever the developer's shell holds
     return fake
 
 
@@ -454,26 +455,97 @@ def test_extract_from_text_keeps_design_marks():
 
 def test_design_reference_is_only_a_duplicate_of_another_one(run, tg, store):
     store.save_message(CHAT_ID, 10, 7, {"example.com": "https://example.com/"}, [], 1)
-    code, _, err = run("ref https://example.com/#", "--dry-run")
+    design = ("--topic", "42", "--dry-run")  # not a tier topic: design references are welcome
+    code, _, err = run("ref https://example.com/#", *design, tier=None)
     assert code == 0 and "links: 1 (1 of them #-marked design references, 0 already posted)" in err
 
     store.save_message(CHAT_ID, 11, 7, {"example.com#": "https://example.com/#"}, [], 1)
-    code, out, err = run("ref https://example.com#", "--dry-run")
+    code, out, err = run("ref https://example.com#", *design, tier=None)
     assert code == 3 and out == ""
     assert "design reference already posted" in err and f"{LINK}/7/11" in err and f"{LINK}/7/10" not in err
-    assert run("plain https://example.com", "--dry-run")[0] == 3  # the plain link still repeats message 10
+    assert run("plain https://example.com", *design, tier=None)[0] == 3  # the plain link still repeats message 10
 
 
 def test_sent_design_reference_is_recorded_with_its_mark(run, tg, store):
     # Telegram ends the link before the "#": the entity is "https://example.com", the mark is plain text.
     text = "ref https://example.com# and https://b.com/#"
-    tg.script.append(ok(tg_message(70, text, entities=[("url", "https://example.com"), ("url", "https://b.com/#")])))
-    assert run(text)[0] == 0
+    entities = [("url", "https://example.com"), ("url", "https://b.com/#")]
+    tg.script.append(ok(tg_message(70, text, topic=42, entities=entities)))
+    assert run(text, "--topic", "42", tier=None)[0] == 0
     assert store.message_links(CHAT_ID, 70) == ["example.com#", "b.com#"]
     assert [row[0] for row in store.db.execute("SELECT raw_url FROM links ORDER BY rowid")] == [
         "https://example.com#",
         "https://b.com/#",
     ]
+
+
+# --- "#"-marked links don't belong in a tier topic ------------------------
+
+
+def test_marked_link_for_a_tier_topic_is_refused(run, tg, store):
+    code, out, err = run("New: https://example.com/# and https://plain.com/x")
+    assert code == 6 and out == ""
+    assert 'link ending in "#" (a design reference) in a post for a tier topic: https://example.com/#' in err
+    assert "plain.com" not in err and "--allow-design-reference" in err
+    assert tg.requests == [] and store.is_empty()
+
+
+def test_marked_link_is_refused_in_a_dry_run_too(run, tg):
+    code, out, _ = run("https://example.com#", "--dry-run", tier="3")
+    assert code == 6 and out == "" and tg.requests == []
+
+
+def test_allow_design_reference_sends_it_anyway(run, tg, store):
+    text = "New: https://example.com/#"
+    tg.script.append(ok(tg_message(80, text, entities=[("url", "https://example.com/#")])))
+    code, out, err = run(text, "--allow-design-reference")
+    assert code == 0 and out == f"{LINK}/101/80\n"
+    assert 'link ending in "#"' in err  # still pointed out
+    assert store.message_links(CHAT_ID, 80) == ["example.com#"]
+
+
+def test_topic_given_by_id_is_still_recognised_as_a_tier_topic(run, tg):
+    code, _, err = run("https://example.com#", "--topic", "102", "--dry-run", tier=None)
+    assert code == 6 and "tier topic" in err
+    assert run("https://example.com#", "--topic", "42", "--dry-run", tier=None)[0] == 0
+
+
+def test_real_fragments_and_hashtags_are_fine_in_a_tier_topic(run, tg):
+    code, _, err = run("https://example.com/#pricing https://b.com/#/route c.com #design", "--dry-run")
+    assert code == 0 and "tier topic" not in err
+
+
+def test_without_tier_topics_nothing_is_a_tier_topic(run, tg, monkeypatch):
+    monkeypatch.delenv("TIER_TOPICS")
+    assert run("https://example.com#", "--topic", "101", "--dry-run", tier=None)[0] == 0
+
+
+def test_malformed_tier_topics_does_not_block_an_explicit_topic(run, tg, monkeypatch):
+    monkeypatch.setenv("TIER_TOPICS", "1=one")
+    code, _, err = run("https://example.com#", "--topic", "101", "--dry-run", tier=None)
+    assert code == 0 and "cannot tell whether topic 101 is a tier topic" in err
+
+
+def test_marked_link_into_an_ignored_tier_topic_is_not_checked(run, tg, monkeypatch):
+    monkeypatch.setenv("IGNORED_TOPIC_IDS", "101")  # the bot wouldn't answer there either
+    assert run("https://example.com#", "--dry-run")[0] == 0
+
+
+def test_marked_and_repeated_reports_both_and_refuses_for_the_mark(run, tg, store):
+    store.save_message(CHAT_ID, 11, 7, {"example.com#": "https://example.com/#"}, [], 1)
+    code, out, err = run("https://example.com#")
+    assert code == 6 and out == ""
+    assert "design reference already posted" in err and f"{LINK}/7/11" in err
+    assert run("https://example.com#", "--allow-design-reference")[0] == 3  # the repeat is still refused
+    assert tg.requests == []
+
+
+def test_mark_only_telegram_noticed_is_flagged_after_sending(run, tg):
+    text = "see пример.example#"  # our regex does not link bare non-ASCII domains, Telegram does
+    tg.script.append(ok(tg_message(81, text, entities=[("url", "пример.example")])))
+    code, out, err = run(text)
+    assert code == 0 and out == f"{LINK}/101/81\n"
+    assert 'holds a link ending in "#" not spotted before sending' in err
 
 
 # --- limits and failures -------------------------------------------------

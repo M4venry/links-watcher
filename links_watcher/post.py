@@ -1,6 +1,7 @@
 """Publish a message into a forum topic as the bot, and record it in the database.
 
     links-watcher post --tier {1,2,3} --text-file PATH [--dry-run] [--allow-duplicate]
+                       [--allow-design-reference]
     links-watcher post --topic ID --text-file -        # explicit topic, text from stdin
 
 Bots never receive their own messages, so a message sent here is also stored exactly as if the
@@ -11,6 +12,10 @@ stops the post (exit 3) unless ``--allow-duplicate`` is given. The bot's own rul
 General and in ignored topics don't count as copies, nothing is compared when posting *into* one
 of those, and "#"-marked design references are only compared with each other.
 
+A "#"-marked link aimed at a tier topic (a topic named in TIER_TOPICS) also stops the post
+(exit 6): design references don't belong there, and the bot would answer such a message with a
+warning. ``--allow-design-reference`` sends it anyway.
+
 Output: stdout carries one line and only on success, the t.me link of the new message. Everything
 else goes to stderr. Exit codes:
 
@@ -20,6 +25,7 @@ else goes to stderr. Exit codes:
     3  not sent: a link in the text was already posted
     4  SENT, but recording it in the database failed
     5  unknown: the connection failed mid-request, the message may or may not be there
+    6  not sent: a "#"-marked link (a design reference) in a post for a tier topic
 
 Configuration comes from the environment, the same variables the bot uses (BOT_TOKEN,
 ALLOWED_CHAT_IDS, DB_PATH, IGNORED_TOPIC_IDS) plus TIER_TOPICS. A ``.env`` file in the current folder fills in
@@ -44,7 +50,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .checker import message_link, normalize_all
+from .checker import marked_links, message_link, normalize_all
 from .normalize import is_design_reference, with_design_mark
 from .store import GENERAL_TOPIC_ID, MessageRef, Store
 
@@ -55,7 +61,7 @@ MAX_ATTEMPTS = 5  # sends tried while Telegram keeps answering 429
 MAX_RETRY_WAIT = 300  # a longer flood wait is reported instead of slept through
 TIERS = (1, 2, 3)
 
-EXIT_OK, EXIT_ERROR, EXIT_DUPLICATE, EXIT_NOT_RECORDED, EXIT_UNKNOWN = 0, 1, 3, 4, 5
+EXIT_OK, EXIT_ERROR, EXIT_DUPLICATE, EXIT_NOT_RECORDED, EXIT_UNKNOWN, EXIT_MARKED = 0, 1, 3, 4, 5, 6
 
 
 class PostError(Exception):
@@ -131,6 +137,15 @@ def parse_tier_topics(raw: str) -> dict[int, int]:
             raise PostError(f"TIER_TOPICS names tier {tier}, but tiers are {', '.join(map(str, TIERS))}")
         topics[int(tier)] = int(topic)
     return topics
+
+
+def is_tier_topic(topic: int, config: Mapping[str, str]) -> bool:
+    """Is ``topic`` one of the TIER_TOPICS? (It may have been picked with --topic instead of --tier.)"""
+    try:
+        return topic in parse_tier_topics(config.get("TIER_TOPICS", "")).values()
+    except PostError as err:  # only with --topic: --tier has already needed a valid value
+        say(f"warning: {err}; cannot tell whether topic {topic} is a tier topic")
+        return False
 
 
 def resolve_topic(tier: int | None, topic: int | None, config: Mapping[str, str]) -> int:
@@ -334,7 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Publish a plain-text message into a forum topic as the bot, and record it in the database.",
         epilog="stdout: the t.me link of the new message, on success only. "
         "Exit codes: 0 ok, 1 not sent, 2 bad usage, 3 duplicate link (not sent), "
-        "4 sent but not recorded, 5 unknown whether sent.",
+        "4 sent but not recorded, 5 unknown whether sent, 6 #-marked link for a tier topic (not sent).",
     )
     parser.add_argument("--tier", type=int, choices=TIERS, help="post to this tier's topic (looked up in TIER_TOPICS)")
     parser.add_argument("--topic", type=int, metavar="ID", help="post to this forum topic id; overrides --tier")
@@ -342,6 +357,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="check everything, but send and record nothing")
     parser.add_argument(
         "--allow-duplicate", action="store_true", help="post even if a link in the text was already posted"
+    )
+    parser.add_argument(
+        "--allow-design-reference",
+        action="store_true",
+        help="post into a tier topic even if a link ends in a bare # (the mark of a design reference)",
     )
     return parser
 
@@ -376,6 +396,17 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
             say(f"{kind} already posted: {keys[key]}")
             for ref in refs:
                 say(f"  earlier post: {message_link(chat_id, None, ref)}")
+        # A design reference in a tier topic: the bot answers those with a warning when people post them.
+        in_tier = not unchecked and is_tier_topic(topic, config)
+        marks = marked_links(keys) if in_tier else {}
+        for raw in marks.values():
+            say(f'link ending in "#" (a design reference) in a post for a tier topic: {raw}')
+        if marks and not args.allow_design_reference:
+            raise PostError(
+                f'refused, {len(marks)} link(s) ending in "#" do not belong in a tier topic; nothing sent '
+                '(remove the "#", or --allow-design-reference overrides)',
+                EXIT_MARKED,
+            )
         if copies and not args.allow_duplicate:
             raise PostError(
                 f"refused, {len(copies)} link(s) already posted; nothing sent (--allow-duplicate overrides)",
@@ -413,6 +444,10 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
             for key, refs in late.items():
                 if key not in keys and len(refs) > 1:
                     say(f"warning: the sent message repeats a link not spotted before sending: {key}")
+        if in_tier:
+            for key in marked_links(normalize_all(*extract_from_message(message))[0]):
+                if key not in marks:
+                    say(f'warning: the sent message holds a link ending in "#" not spotted before sending: {key}')
         say(f"sent to {where} and recorded as message {message_id}")
         print(message_link(chat_id, None, MessageRef(message_id, thread_id)), flush=True)
         return EXIT_OK

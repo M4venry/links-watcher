@@ -20,10 +20,13 @@ from links_watcher.bot import (
     build_app,
     extract,
     parse_ids,
+    tier_topic_ids,
     run_scan,
     to_incoming,
 )
 from links_watcher.checker import (
+    MARK_ADVICE,
+    MARK_TEXT,
     MAX_REPLY_LEN,
     NEW_HASHTAG_TEXT,
     NO_GENERAL_REPEATS_TEXT,
@@ -140,9 +143,9 @@ def tg():
 def send(store, tg):
     """send(message_id, parts, ...) -> list of warning texts now attached to that message."""
 
-    def _send(message_id, parts, **kw):
+    def _send(message_id, parts, *, tier_topics=(), **kw):
         incoming = to_incoming(make_message(message_id, parts, **kw))
-        asyncio.run(handle(store, tg.responder(message_id), incoming))
+        asyncio.run(handle(store, tg.responder(message_id), incoming, tier_topics=tier_topics))
         return tg.warnings_for(message_id)
 
     return _send
@@ -504,6 +507,175 @@ def test_upgrade_rekeys_design_references_stored_by_older_versions(tmp_path):
 def test_upgrade_of_a_new_database_does_nothing():
     store = Store(":memory:")
     assert store.upgrade() == 0 and store.is_empty()
+
+
+# --- "#"-marked links don't belong in a tier topic ------------------------
+
+TIER = 101
+TIERS = frozenset({TIER, 102, 103})
+
+
+def mark_warning(*urls):
+    return MARK_TEXT + "\n" + "\n".join(urls) + "\n\n" + MARK_ADVICE
+
+
+@pytest.fixture
+def tier(send):
+    """Like ``send``, but in a forum whose tier topics are 101-103; the message goes to 101 by default."""
+
+    def _send(message_id, parts, *, thread_id=TIER, **kw):
+        return send(message_id, parts, thread_id=thread_id, forum=True, tier_topics=TIERS, **kw)
+
+    return _send
+
+
+def test_marked_link_in_a_tier_topic_gets_a_reply_naming_it(tier):
+    replies = tier(10, ["new: ", ("url", "https://example.com/#"), " and ", ("url", "plain.com/x")])
+    assert replies == [mark_warning("https://example.com/#")]
+    assert "edit the message and remove it" in replies[0] and "design reference" in replies[0]
+
+
+def test_mark_left_outside_the_link_is_flagged_too(tier):
+    assert tier(10, [("url", "example.com"), "# ", ("url", "b.com/#")]) == [
+        mark_warning("https://example.com#", "https://b.com/#")
+    ]
+
+
+def test_marked_link_outside_the_tier_topics_is_fine(tier, send):
+    assert tier(10, [("url", "https://example.com/#")], thread_id=42) == []  # e.g. the design references topic
+    assert tier(11, [("url", "https://example.com/#x")], thread_id=None) == []  # General
+
+
+def test_no_tier_topics_means_no_such_reply(send):
+    assert send(10, [("url", "https://example.com/#")], thread_id=TIER, forum=True) == []
+
+
+def test_real_fragments_and_hashtags_get_no_mark_reply(tier):
+    parts = [("url", "example.com/#pricing"), " ", ("url", "b.com/#/route"), " ", ("url", "c.com"), " ", ("hashtag", "#x")]
+    assert tier(10, parts) == [NEW_HASHTAG_TEXT]
+
+
+def test_mark_reply_coexists_with_the_repeat_and_new_hashtag_replies(tier):
+    tier(10, [("url", "https://example.com/#")], thread_id=42)
+    replies = tier(11, [("url", "example.com"), "# ", ("hashtag", "#fresh")])
+    assert sorted(replies) == sorted(
+        [f"{REPEATED_TEXT}\n{LINK}/42/10", NEW_HASHTAG_TEXT, mark_warning("https://example.com#")]
+    )
+
+
+def test_edit_removing_the_mark_retracts_the_reply(tier, store):
+    assert tier(10, [("url", "https://example.com/#")])
+    assert tier(10, [("url", "https://example.com/")]) == []
+    assert store.get_warnings(CHAT_ID, 10) == {}
+
+
+def test_mark_reply_that_cannot_be_deleted_is_neutralised(tier, tg):
+    tier(10, [("url", "https://example.com/#")])
+    tg.undeletable.update(tg.posted)  # older than 48h
+    assert tier(10, [("url", "https://example.com/")]) == [RETRACTED_TEXT["mark"]]
+
+
+def test_mark_reply_is_not_duplicated_on_edits(tier, tg):
+    tier(10, [("url", "https://example.com/#")])
+    (wid,) = tg.posted
+    assert tier(10, ["typo fixed: ", ("url", "https://example.com/#")]) == [mark_warning("https://example.com/#")]
+    assert list(tg.posted) == [wid]
+
+
+def test_mark_reply_follows_the_links_on_edit(tier, tg):
+    tier(10, [("url", "https://example.com/#")])
+    (wid,) = tg.posted
+    assert tier(10, [("url", "https://other.com/#"), " ", ("url", "example.com"), "#"]) == [
+        mark_warning("https://other.com/#", "https://example.com#")
+    ]
+    assert list(tg.posted) == [wid]  # edited in place
+
+
+def test_edit_adding_a_mark_gets_the_reply(tier):
+    assert tier(10, [("url", "https://example.com/")]) == []
+    assert tier(10, [("url", "https://example.com/"), "#"]) == [mark_warning("https://example.com/#")]
+
+
+def test_mark_reply_goes_when_its_message_is_deleted(tier, store, tg):
+    tier(10, [("url", "https://example.com/#")])
+    tg.deleted.add(10)
+    asyncio.run(recheck(store, tg.responder(0), CHAT_ID, None, 0, forum=True))
+    assert tg.posted == {} and store.get_warnings(CHAT_ID, 10) == {}
+
+
+def test_marked_link_from_before_is_not_flagged_retroactively(tier, store):
+    store.save_message(CHAT_ID, 10, TIER, {"example.com#": "https://example.com/#"}, [], 0)  # e.g. imported
+    assert tier(10, ["edited ", ("url", "https://example.com/#")]) == []
+    assert tier(10, [("url", "https://example.com/#"), " ", ("url", "new.com/#")]) == [
+        mark_warning("https://example.com/#", "https://new.com/#")  # but a mark the edit adds is
+    ]
+
+
+def test_dismissed_mark_reply_stays_gone_until_another_mark_is_added(tier, tg):
+    tier(10, [("url", "https://example.com/#")])
+    tg.posted.clear()  # an admin deleted the reply
+    assert tier(10, [("url", "https://example.com/#"), " unrelated edit"]) == []
+    assert tier(10, [("url", "https://example.com/#"), " ", ("url", "b.com/#")]) == [
+        mark_warning("https://example.com/#", "https://b.com/#")
+    ]
+
+
+def test_ignored_topic_wins_over_tier_topic(tier, store):
+    store.ignored_topics = frozenset({TIER})
+    assert tier(10, [("url", "https://example.com/#")]) == []
+
+
+def test_tier_topic_ids_are_read_from_tier_topics():
+    assert tier_topic_ids("1=101, 2=102,3=103") == {101, 102, 103}
+    assert tier_topic_ids("") == frozenset()
+
+
+@pytest.mark.parametrize("raw", ["1=one", "101,102", "4=101", "1=101;2=102", "=", "1=101,,x"])
+def test_bad_tier_topics_switches_the_reply_off_instead_of_crashing(raw, caplog):
+    with caplog.at_level("WARNING", logger="links_watcher"):
+        assert tier_topic_ids(raw) == frozenset()
+    assert "TIER_TOPICS" in caplog.text and "not flagged" in caplog.text
+
+
+def test_incoming_messages_are_checked_against_the_tier_topics(store, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    seen = []
+
+    async def fake_handle(store, responder, incoming, *, tier_topics):
+        seen.append((incoming.message_id, tier_topics))
+
+    monkeypatch.setattr(bot_module, "handle", fake_handle)
+    app = build_app("1:x", store, set(), tier_topics={101, 102})
+    assert app.bot_data["tier_topics"] == {101, 102}
+    context = SimpleNamespace(bot=None, bot_data=app.bot_data)
+    asyncio.run(bot_module.on_message(SimpleNamespace(effective_message=make_message(7, ["x"])), context))
+    assert seen == [(7, {101, 102})]
+
+
+@pytest.mark.parametrize("raw, expected", [("1=101,2=102", {101, 102}), ("1=oops", set()), (None, set())])
+def test_startup_reads_tier_topics_and_survives_a_bad_value(monkeypatch, tmp_path, raw, expected):
+    from links_watcher import bot as bot_module
+
+    built = {}
+
+    def fake_build_app(token, store, allowed, *args, tier_topics, **kwargs):
+        built.update(store=store, tier_topics=tier_topics)
+        return SimpleNamespace(run_polling=lambda **kw: None)
+
+    monkeypatch.setattr(bot_module, "build_app", fake_build_app)
+    monkeypatch.setenv("BOT_TOKEN", "1:x")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "db.sqlite"))
+    monkeypatch.setenv("ARCHIVE_DIR", str(tmp_path / "none"))
+    monkeypatch.delenv("IGNORED_TOPIC_IDS", raising=False)
+    monkeypatch.delenv("ALLOWED_CHAT_IDS", raising=False)
+    if raw is None:
+        monkeypatch.delenv("TIER_TOPICS", raising=False)
+    else:
+        monkeypatch.setenv("TIER_TOPICS", raw)
+    bot_module.main()
+    assert built["tier_topics"] == expected
+    built["store"].close()
 
 
 # --- wiring: the background jobs and startup honour the rules above ------
