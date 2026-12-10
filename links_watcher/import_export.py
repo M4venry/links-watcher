@@ -101,8 +101,8 @@ def import_export(
     count = 0
     for msg in sorted((m for m in all_messages if m.get("type") == "message"), key=lambda m: m["id"]):
         keys, tags = normalize_all(*_entities(msg))
-        if not keys and not tags:
-            continue
+        if not keys and not tags or store.was_archived(chat_id, msg["id"]):
+            continue  # nothing to store, or a post an admin archived: it must not come back to life
         if store.has_message(chat_id, msg["id"]):
             for key, raw in keys.items() if remark else ():
                 if is_design_reference(key):

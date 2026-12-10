@@ -3,13 +3,17 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from telegram import Chat, Message, MessageEntity, User
-from telegram.error import BadRequest, RetryAfter
+from telegram import Chat, ForumTopicCreated, Message, MessageEntity, User
+from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from telegram.ext import CommandHandler
 
 from links_watcher.bot import (
+    ADMINS_ONLY_TEXT,
+    ARCHIVE_IGNORED_TOPIC_TEXT,
+    ARCHIVE_USAGE_TEXT,
     COMMANDS,
+    UNARCHIVE_USAGE_TEXT,
     FULL_SCAN_PAUSE,
     HELP_TEXT,
     SCAN_FAILED_TEXT,
@@ -25,10 +29,12 @@ from links_watcher.bot import (
     to_incoming,
 )
 from links_watcher.checker import (
+    ARCHIVED_TEXT,
     MARK_ADVICE,
     MARK_TEXT,
     MAX_REPLY_LEN,
     NEW_HASHTAG_TEXT,
+    NO_ARCHIVED_TEXT,
     NO_GENERAL_REPEATS_TEXT,
     NO_HASHTAGS_TEXT,
     NO_HASHTAG_LINKS_TEXT,
@@ -44,6 +50,7 @@ from links_watcher.checker import (
     scan_repeats,
     sweep_all,
 )
+from links_watcher.normalize import normalize_url
 from links_watcher.store import MessageRef, Store, Warning
 
 CHAT_ID = -1001234567890
@@ -676,6 +683,472 @@ def test_startup_reads_tier_topics_and_survives_a_bad_value(monkeypatch, tmp_pat
     bot_module.main()
     assert built["tier_topics"] == expected
     built["store"].close()
+
+
+# --- /archive, /unarchive, /archived --------------------------------------
+
+ADMIN, MEMBER, BOT_ID = 1, 2, 999
+DAY = 1_797_000_000  # 2026-12-11 UTC
+ARCHIVED_ON = "2026-12-11"
+
+
+class FakeBot:
+    """The Bot API calls the archive commands make: who is an admin, and deleting messages."""
+
+    id = BOT_ID
+
+    def __init__(self, store):
+        self.store = store
+        self.admins = {ADMIN}
+        self.can_delete = True  # the bot's "Delete messages" admin right
+        self.too_old: set[int] = set()  # posts Telegram won't let a bot delete (older than 48h)
+        self.lookup_fails = False
+        self.deleted: list[int] = []
+        self.replies: list[str] = []
+        self.edits: list[tuple[int, str]] = []
+        self.archived_when_deleting: list[bool] = []
+        self.next_id = 5000
+
+    @property
+    def posts_deleted(self) -> list[int]:
+        """The deleted messages that were not the bot's own replies (those have large ids here)."""
+        return [message_id for message_id in self.deleted if message_id < 5000]
+
+    async def get_chat_member(self, chat_id, user_id):
+        if self.lookup_fails:
+            raise TelegramError("timed out")
+        if user_id == self.id:
+            return SimpleNamespace(status="administrator", can_delete_messages=self.can_delete)
+        return SimpleNamespace(status="administrator" if user_id in self.admins else "member")
+
+    async def delete_message(self, chat_id, message_id):
+        own = message_id > 5000
+        if not own and (not self.can_delete or message_id in self.too_old):
+            raise BadRequest("Message can't be deleted")
+        self.archived_when_deleting.append(bool(self.store.archived_links(chat_id)))
+        self.deleted.append(message_id)
+
+    async def edit_message_text(self, text, chat_id, message_id, **kwargs):
+        self.edits.append((message_id, text))
+
+    async def set_message_reaction(self, chat_id, message_id, reaction):
+        if message_id in self.deleted:
+            raise BadRequest("Message to react not found")
+
+
+@pytest.fixture
+def bot(store):
+    return FakeBot(store)
+
+
+@pytest.fixture
+def command(store, bot, monkeypatch):
+    """command(handler, text, reply_to=..., ...) runs a command handler; the bot's replies land in bot.replies."""
+    from links_watcher import bot as bot_module
+
+    monkeypatch.setattr(bot_module.time, "time", lambda: DAY)
+    context = SimpleNamespace(
+        bot=bot,
+        bot_data={"store": store, "allowed_chats": set(), "seen_chats": set(), "lock": asyncio.Lock()},
+    )
+
+    def _command(
+        handler, text, *, reply_to=None, user_id=ADMIN, message_id=500, thread_id=None, forum=True,
+        sender_chat=None, reply_chain=None,
+    ):
+        chat = Chat(id=CHAT_ID, type=Chat.SUPERGROUP, title="g", is_forum=forum)
+
+        async def reply_text(text, **kwargs):
+            bot.next_id += 1
+            bot.replies.append(text)
+            return SimpleNamespace(message_id=bot.next_id)
+
+        message = SimpleNamespace(
+            message_id=message_id,
+            text=text,
+            chat=chat,
+            from_user=User(id=user_id, first_name="U", is_bot=False),
+            sender_chat={"group": chat, "channel": Chat(id=-1009, type=Chat.CHANNEL)}.get(sender_chat),
+            reply_to_message=reply_to,
+            is_topic_message=thread_id is not None,
+            # Outside topics Telegram still fills this in for replies: the id of the message answered.
+            message_thread_id=thread_id if reply_chain is None else reply_chain,
+            entities=(),
+            reply_text=reply_text,
+        )
+        asyncio.run(getattr(bot_module, handler)(SimpleNamespace(effective_message=message), context))
+
+    return _command
+
+
+POST = ["Old tool: ", ("url", "https://example.com/tool"), " and ", ("url", "b.com/x"), " ", ("hashtag", "#tools")]
+
+
+def post_message(message_id=10, parts=None, thread_id=3, **kw):
+    return make_message(message_id, parts or POST, thread_id=thread_id, forum=True, **kw)
+
+
+@pytest.fixture
+def posted(send):
+    """A post the bot has seen arrive (so it is in the live data), returned as the Message to reply to."""
+
+    def _posted(message_id=10, parts=None, thread_id=3):
+        send(message_id, parts or POST, thread_id=thread_id, forum=True)
+        return post_message(message_id, parts, thread_id)
+
+    return _posted
+
+
+def test_archive_records_every_link_then_deletes_the_post_and_the_command(command, posted, store, bot):
+    command("on_archive", "/archive out of date, see the wiki", reply_to=posted(), thread_id=3)
+    rows = store.db.execute(
+        "SELECT url_key, raw_url, reason, archived_at, message_id, thread_id, posted_at, post_text, unarchived_at "
+        "FROM archived ORDER BY rowid"
+    ).fetchall()
+    text = "Old tool: https://example.com/tool and b.com/x #tools"
+    posted_at = int(NOW.timestamp())
+    assert rows == [
+        ("example.com/tool", "https://example.com/tool", "out of date, see the wiki", DAY, 10, 3, posted_at, text, None),
+        ("b.com/x", "b.com/x", "out of date, see the wiki", DAY, 10, 3, posted_at, text, None),
+    ]
+    # The reply that hung on the post (its "new hashtag" notice), the post, then the command.
+    assert bot.deleted == [10001, 10, 500]
+    assert bot.archived_when_deleting == [True] * 3  # never deleted before the record is committed
+    assert bot.replies == []  # nothing is left behind in the topic
+    assert not store.has_message(CHAT_ID, 10) and store.all_message_ids(CHAT_ID) == []
+
+
+def test_archive_without_a_reason(command, posted, store):
+    command("on_archive", "/archive@links_watcher_bot", reply_to=posted(), thread_id=3)
+    assert [record.reason for record in store.archived_links(CHAT_ID).values()] == ["", ""]
+
+
+def test_anonymous_admin_may_archive(command, posted, store, bot):
+    command("on_archive", "/archive", reply_to=posted(), thread_id=3, user_id=1087968824, sender_chat="group")
+    assert len(store.archived_links(CHAT_ID)) == 2 and bot.posts_deleted == [10, 500]
+
+
+@pytest.mark.parametrize("who", ["member", "channel", "lookup fails"])
+def test_archive_is_refused_to_anyone_who_is_not_an_admin(command, posted, store, bot, who):
+    bot.lookup_fails = who == "lookup fails"
+    command(
+        "on_archive", "/archive spam", reply_to=posted(), thread_id=3,
+        user_id=ADMIN if who == "lookup fails" else MEMBER, sender_chat="channel" if who == "channel" else None,
+    )
+    assert bot.replies == [ADMINS_ONLY_TEXT]
+    assert store.archived_links(CHAT_ID) == {} and bot.deleted == [] and store.has_message(CHAT_ID, 10)
+
+
+def test_archive_without_a_reply_explains_how_to_use_it(command, store, bot):
+    command("on_archive", "/archive", forum=False)
+    assert bot.replies == [ARCHIVE_USAGE_TEXT] and bot.deleted == [] and store.is_empty()
+
+
+def test_archive_in_a_topic_never_takes_the_topic_itself_for_the_post(command, store, bot):
+    # A message that replies to nothing still points at the service message that created the topic.
+    created = Message(
+        message_id=3, date=NOW, chat=Chat(id=CHAT_ID, type=Chat.SUPERGROUP, is_forum=True),
+        forum_topic_created=ForumTopicCreated(name="Tools", icon_color=1), message_thread_id=3, is_topic_message=True,
+    )
+    command("on_archive", "/archive", reply_to=created, thread_id=3)
+    # ...and even without that marker, a reply to the topic's first message is not a reply.
+    command("on_archive", "/archive", reply_to=post_message(3, [("url", "a.com")]), thread_id=3)
+    assert bot.replies == [ARCHIVE_USAGE_TEXT] * 2 and bot.deleted == [] and store.is_empty()
+
+
+def test_archive_of_a_post_without_links_changes_nothing(command, send, store, bot):
+    send(10, ["no link here ", ("hashtag", "#tools")], thread_id=3, forum=True)
+    command("on_archive", "/archive", reply_to=post_message(10, ["no link here ", ("hashtag", "#tools")]), thread_id=3)
+    assert bot.replies == [ARCHIVE_USAGE_TEXT] and bot.deleted == []
+    assert store.archived_links(CHAT_ID) == {} and store.has_message(CHAT_ID, 10)
+
+
+def test_archive_keeps_the_record_when_the_bot_may_not_delete(command, posted, store, bot):
+    bot.can_delete = False
+    command("on_archive", "/archive gone", reply_to=posted(), thread_id=3)
+    assert len(store.archived_links(CHAT_ID)) == 2  # kept
+    assert bot.posts_deleted == []  # neither the post nor the command
+    (reply,) = bot.replies
+    assert "Archived 2 link(s)" in reply and "record is kept" in reply and "delete it by hand" in reply
+    assert 'missing the "Delete messages" admin right' in reply
+    assert not store.has_message(CHAT_ID, 10)  # archived, so no longer a live post
+
+
+def test_archive_says_so_when_telegram_refuses_the_deletion(command, posted, store, bot):
+    bot.too_old.add(10)
+    command("on_archive", "/archive", reply_to=posted(), thread_id=3)
+    (reply,) = bot.replies
+    assert "older than 48 hours" in reply and "delete it by hand" in reply
+    assert len(store.archived_links(CHAT_ID)) == 2 and bot.posts_deleted == []
+
+
+def test_archive_in_an_ignored_topic_is_refused(command, posted, store, bot):
+    post = posted(thread_id=9)
+    store.ignored_topics = frozenset({9})
+    command("on_archive", "/archive", reply_to=post, thread_id=9)
+    assert bot.replies == [ARCHIVE_IGNORED_TOPIC_TEXT] and store.archived_links(CHAT_ID) == {} and bot.deleted == []
+
+
+def test_archive_works_on_a_post_in_general(command, send, store, bot):
+    send(10, [("url", "a.com")], forum=True)
+    command("on_archive", "/archive", reply_to=make_message(10, [("url", "a.com")], forum=True))
+    assert list(store.archived_links(CHAT_ID)) == ["a.com"] and bot.deleted == [10, 500]
+
+
+def test_archive_works_in_a_group_without_topics(command, send, store, bot):
+    send(10, [("url", "a.com")])
+    command("on_archive", "/archive", reply_to=make_message(10, [("url", "a.com")]), forum=False, reply_chain=10)
+    assert list(store.archived_links(CHAT_ID)) == ["a.com"] and bot.deleted == [10, 500]
+
+
+def test_archive_says_what_it_did_when_only_the_command_could_not_be_deleted(command, store, bot):
+    bot.can_delete = False  # ...but a bot can always delete what it posted itself
+    own = post_message(5500, [("url", "posted-by-bot.com")])
+    own._unfreeze()
+    own.from_user = User(id=BOT_ID, first_name="bot", is_bot=True)
+    store.save_message(CHAT_ID, 5500, 3, {"posted-by-bot.com": "posted-by-bot.com"}, [], 1)
+    command("on_archive", "/archive", reply_to=own, thread_id=3)
+    assert bot.deleted == [5500] and bot.replies == ["Archived 1 link(s) and deleted the post."]
+
+
+def test_archived_post_that_could_not_be_deleted_stays_out_of_the_live_data(command, posted, send, store, bot):
+    bot.too_old.add(10)
+    parts = [("url", "https://example.com/tool"), " and ", ("url", "b.com/x")]
+    command("on_archive", "/archive", reply_to=posted(parts=parts), thread_id=3)
+    # Someone edits the post before an admin deletes it by hand: no warning about itself, not tracked again.
+    assert send(10, parts + [" (edited)"], thread_id=3, forum=True) == []
+    assert not store.has_message(CHAT_ID, 10)
+    assert send(11, [("url", "b.com/x")], thread_id=3, forum=True) == [
+        f"{ARCHIVED_TEXT}\nhttps://b.com/x\narchived on {ARCHIVED_ON}: no reason given"
+    ]  # an archived link, but not a repeat of the archived post
+
+
+def test_archive_ignores_the_bots_own_replies_but_takes_its_own_posts(command, store, bot):
+    me = User(id=BOT_ID, first_name="bot", is_bot=True)
+    warning = post_message(20, [f"{REPEATED_TEXT}\n", ("url", f"{LINK}/3/10")])
+    warning._unfreeze()
+    warning.from_user = me
+    command("on_archive", "/archive", reply_to=warning, thread_id=3)
+    assert bot.replies == [ARCHIVE_USAGE_TEXT] and store.archived_links(CHAT_ID) == {} and bot.deleted == []
+
+    own = post_message(21, [("url", "posted-by-bot.com")])  # sent with `links-watcher post`, so it is tracked
+    own._unfreeze()
+    own.from_user = me
+    store.save_message(CHAT_ID, 21, 3, {"posted-by-bot.com": "posted-by-bot.com"}, [], 1)
+    command("on_archive", "/archive", reply_to=own, thread_id=3)
+    assert list(store.archived_links(CHAT_ID)) == ["posted-by-bot.com"] and bot.deleted == [21, 500]
+
+
+def test_archive_removes_the_warnings_that_hung_on_the_post(command, send, store, tg, bot):
+    send(10, [("url", "a.com")], thread_id=3, forum=True)
+    send(11, [("url", "a.com")], thread_id=3, forum=True)
+    assert send(12, [("url", "a.com")], thread_id=3, forum=True) == [f"{REPEATED_TEXT}\n{LINK}/3/10"]
+    warned_11 = store.get_warnings(CHAT_ID, 11)["link"].message_id
+    warned_12 = store.get_warnings(CHAT_ID, 12)["link"].message_id
+    command("on_archive", "/archive", reply_to=post_message(10, [("url", "a.com")]), thread_id=3)
+    assert warned_11 in bot.deleted  # 11 is now the first copy: its warning goes
+    assert bot.edits == [(warned_12, f"{REPEATED_TEXT}\n{LINK}/3/11")]  # 12 is re-pointed
+    assert store.get_warnings(CHAT_ID, 11) == {}
+
+
+# Later posts of an archived link.
+
+
+@pytest.fixture
+def archived(store):
+    """archived(url, reason) records a link as archived on ARCHIVED_ON."""
+
+    def _archived(url="https://example.com/tool", reason="out of date", message_id=5, when=DAY):
+        store.archive_message(CHAT_ID, message_id, 3, {normalize_url(url): url}, reason, when, 1, "the post")
+
+    return _archived
+
+
+def archived_warning(url, reason="out of date"):
+    return f"{ARCHIVED_TEXT}\n{url}\narchived on {ARCHIVED_ON}: {reason}"
+
+
+def test_posting_an_archived_link_gets_a_warning_with_date_and_reason(send, archived):
+    archived()
+    assert send(20, [("url", "http://www.example.com/tool/?utm=1")], thread_id=7, forum=True) == [
+        archived_warning("http://www.example.com/tool/?utm=1")
+    ]
+
+
+def test_archived_warning_without_a_reason(send, archived):
+    archived(reason="")
+    assert send(20, [("url", "example.com/tool")]) == [archived_warning("https://example.com/tool", "no reason given")]
+
+
+def test_archived_link_is_not_flagged_in_general_or_an_ignored_topic(send, archived, store):
+    archived()
+    store.ignored_topics = frozenset({9})
+    assert send(20, [("url", "example.com/tool")], forum=True) == []  # General
+    assert send(21, [("url", "example.com/tool")], thread_id=9, forum=True) == []
+    assert send(22, [("url", "example.com/tool")], thread_id=7, forum=True) != []
+
+
+def test_archiving_respects_the_design_reference_namespace(send, archived):
+    archived("https://example.com/#")
+    assert send(20, [("url", "https://example.com/")]) == []  # the plain link is not archived
+    assert send(21, [("url", "example.com"), "#"]) == [archived_warning("https://example.com#")]
+    archived("plain.com", message_id=6)
+    assert send(22, [("url", "plain.com/#")]) == []  # ...and the other way round
+
+
+def test_archived_warning_coexists_with_the_other_warnings(send, archived):
+    archived()
+    send(19, [("url", "example.com/tool")], thread_id=3, forum=True)  # warned, and now a live copy
+    replies = send(20, [("url", "example.com/tool"), " ", ("hashtag", "#fresh")], thread_id=7, forum=True)
+    assert sorted(replies) == sorted(
+        [f"{REPEATED_TEXT}\n{LINK}/3/19", NEW_HASHTAG_TEXT, archived_warning("https://example.com/tool")]
+    )
+
+
+def test_archived_warning_follows_edits_like_the_others(send, archived, tg, store):
+    archived()
+    archived("b.com/x", "spam", message_id=6)
+    send(20, [("url", "example.com/tool")])
+    (wid,) = tg.posted
+    assert send(20, ["typo ", ("url", "example.com/tool")]) == [archived_warning("https://example.com/tool")]
+    assert send(20, [("url", "example.com/tool"), " ", ("url", "b.com/x")]) == [
+        archived_warning("https://example.com/tool") + "\nhttps://b.com/x\narchived on 2026-12-11: spam"
+    ]
+    assert list(tg.posted) == [wid]  # one reply, edited in place
+    assert send(20, ["link removed"]) == [] and store.get_warnings(CHAT_ID, 20) == {}
+
+
+def test_post_that_already_held_the_link_is_not_flagged_when_edited_later(send, archived):
+    send(20, [("url", "example.com/tool")])  # another copy, posted before the link was archived
+    archived()
+    assert send(20, [("url", "example.com/tool"), " edited"]) == []
+
+
+def test_deleting_posts_by_hand_never_erases_archive_records(command, posted, send, store, tg, bot):
+    bot.too_old.add(10)
+    command("on_archive", "/archive", reply_to=posted(), thread_id=3)  # the post stays: an admin deletes it by hand
+    send(20, [("url", "example.com/tool")], thread_id=7, forum=True)  # warned
+    tg.deleted.update({10, 20})
+    asyncio.run(recheck(store, tg.responder(0), CHAT_ID, None, 0, forum=True))
+    asyncio.run(sweep_all(store, tg.responder(0), CHAT_ID, None, forum=True))
+    assert store.all_message_ids(CHAT_ID) == []
+    assert list(store.archived_links(CHAT_ID)) == ["example.com/tool", "b.com/x"]
+
+
+def test_archive_alone_does_not_make_a_database_look_fresh(store, archived):
+    archived()
+    assert not store.is_empty()
+
+
+# /unarchive and /archived.
+
+
+def test_unarchive_frees_the_link_but_keeps_the_record(command, archived, send, store, bot):
+    archived()
+    command("on_unarchive", "/unarchive www.example.com/tool/")
+    assert bot.replies == ["No longer archived: https://www.example.com/tool/"]
+    assert store.archived_links(CHAT_ID) == {}
+    assert send(20, [("url", "example.com/tool")]) == []  # free to post again
+    kept = store.db.execute("SELECT post_text, unarchived_at FROM archived").fetchall()
+    assert kept == [("the post", DAY)]  # the archived post's text is not lost
+    assert store.was_archived(CHAT_ID, 5)
+
+
+def test_unarchive_updates_the_warnings_already_posted(command, archived, send, tg, bot):
+    archived()
+    archived("b.com/x", "spam", message_id=6)
+    send(20, [("url", "example.com/tool")], thread_id=3, forum=True)
+    send(21, [("url", "example.com/tool"), " ", ("url", "b.com/x")], thread_id=3, forum=True)
+
+    async def edit(text, chat_id, message_id, **kwargs):  # the bot acts on the same fake Telegram
+        tg.posted[message_id] = (tg.posted[message_id][0], text)
+
+    async def delete(chat_id, message_id):
+        del tg.posted[message_id]
+
+    bot.edit_message_text, bot.delete_message = edit, delete
+    command("on_unarchive", "/unarchive example.com/tool", thread_id=3)
+    assert tg.warnings_for(20) == []  # retracted
+    assert tg.warnings_for(21) == [
+        f"{REPEATED_TEXT}\n{LINK}/3/20",  # untouched: it is still a second copy
+        f"{ARCHIVED_TEXT}\nhttps://b.com/x\narchived on {ARCHIVED_ON}: spam",
+    ]
+
+
+def test_unarchive_reports_each_link(command, archived, bot):
+    archived()
+    command("on_unarchive", "/unarchive example.com/tool other.com/x mailto:me@x.com")
+    assert bot.replies == [
+        "No longer archived: https://example.com/tool\nNot archived: https://other.com/x\nNot a link: mailto:me@x.com"
+    ]
+
+
+def test_unarchive_respects_the_design_reference_namespace(command, archived, store, bot):
+    archived("https://example.com/#")
+    command("on_unarchive", "/unarchive example.com")
+    assert bot.replies == ["Not archived: https://example.com"] and len(store.archived_links(CHAT_ID)) == 1
+    command("on_unarchive", "/unarchive example.com#")
+    assert store.archived_links(CHAT_ID) == {}
+
+
+def test_unarchive_needs_a_link_and_an_admin(command, archived, store, bot):
+    archived()
+    command("on_unarchive", "/unarchive")
+    command("on_unarchive", "/unarchive example.com/tool", user_id=MEMBER)
+    assert bot.replies == [UNARCHIVE_USAGE_TEXT, ADMINS_ONLY_TEXT]
+    assert len(store.archived_links(CHAT_ID)) == 1
+
+
+def test_link_can_be_archived_again_after_unarchive(command, posted, archived, store, bot):
+    archived(reason="first time")
+    command("on_unarchive", "/unarchive example.com/tool")
+    command("on_archive", "/archive second time", reply_to=posted(), thread_id=3)
+    assert store.archived_links(CHAT_ID)["example.com/tool"].reason == "second time"
+    assert store.db.execute("SELECT COUNT(*) FROM archived WHERE url_key = 'example.com/tool'").fetchone() == (2,)
+
+
+def test_archived_lists_each_link_with_date_and_reason(command, archived, bot):
+    command("on_archived", "/archived", user_id=MEMBER)  # anyone may look
+    assert bot.replies == [NO_ARCHIVED_TEXT]
+    archived(when=DAY - 86400 * 40, reason="old   reason\nover two lines")
+    archived("https://design.example/#", "", message_id=6)
+    archived("gone.com", "freed again", message_id=7)
+    command("on_unarchive", "/unarchive gone.com")
+    bot.replies.clear()
+    command("on_archived", "/archived", user_id=MEMBER)
+    assert bot.replies == [
+        "Archived links: 2\n\nhttps://example.com/tool\narchived on 2026-11-01: old reason over two lines"
+        "\n\nhttps://design.example/#\narchived on 2026-12-11: no reason given"
+    ]
+
+
+def test_archived_shows_the_latest_record_of_a_link_archived_twice(command, archived, bot):
+    archived(reason="first", when=DAY - 86400)
+    archived(reason="second", message_id=6)
+    command("on_archived", "/archived")
+    assert bot.replies == [f"Archived links: 1\n\nhttps://example.com/tool\narchived on {ARCHIVED_ON}: second"]
+
+
+def test_edited_command_is_not_taken_for_a_post(store, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    handled = []
+
+    async def fake_handle(store, responder, incoming, *, tier_topics):
+        handled.append(incoming.message_id)
+
+    monkeypatch.setattr(bot_module, "handle", fake_handle)
+    context = SimpleNamespace(
+        bot=None, bot_data={"store": store, "allowed_chats": set(), "seen_chats": set(), "lock": asyncio.Lock()}
+    )
+    for message_id, parts in (
+        (1, [("bot_command", "/unarchive"), " ", ("url", "example.com")]),
+        (2, [("bot_command", "/archive@links_watcher_bot"), " see ", ("url", "example.com")]),
+        (3, [("bot_command", "/start"), " ", ("url", "example.com")]),  # not one of mine: an ordinary message
+        (4, ["look: ", ("bot_command", "/archive"), " ", ("url", "example.com")]),
+    ):
+        asyncio.run(bot_module.on_message(SimpleNamespace(effective_message=make_message(message_id, parts)), context))
+    assert handled == [3, 4]
 
 
 # --- wiring: the background jobs and startup honour the rules above ------

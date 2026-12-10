@@ -40,11 +40,28 @@ CREATE INDEX IF NOT EXISTS hashtags_by_message ON hashtags (chat_id, message_id)
 CREATE TABLE IF NOT EXISTS warnings (
     chat_id             INTEGER NOT NULL,
     source_message_id   INTEGER NOT NULL,
-    kind                TEXT    NOT NULL,   -- 'link' | 'hashtag' | 'mark' (a "#"-marked link in a tier topic)
+    kind                TEXT    NOT NULL,   -- 'link' | 'hashtag' | 'mark' ("#"-marked link in a tier topic) | 'archived'
     warning_message_id  INTEGER NOT NULL,
     text                TEXT    NOT NULL,
     PRIMARY KEY (chat_id, source_message_id, kind)
 );
+
+-- Links an admin archived with /archive, one row per link of the archived post. The post itself
+-- is deleted and leaves the tables above; nothing that forgets posts ever touches this one.
+CREATE TABLE IF NOT EXISTS archived (
+    chat_id        INTEGER NOT NULL,
+    url_key        TEXT    NOT NULL,
+    message_id     INTEGER NOT NULL,   -- the archived post
+    thread_id      INTEGER,
+    raw_url        TEXT    NOT NULL,
+    reason         TEXT    NOT NULL,
+    archived_at    INTEGER NOT NULL,
+    posted_at      INTEGER NOT NULL,   -- when the post was written
+    post_text      TEXT    NOT NULL,   -- the whole post, so nothing is lost with the message
+    unarchived_at  INTEGER,            -- set by /unarchive: the record stays, the link is free again
+    PRIMARY KEY (chat_id, url_key, message_id)
+);
+CREATE INDEX IF NOT EXISTS archived_by_message ON archived (chat_id, message_id);
 
 -- Chat exports already loaded (by content hash), so each is imported once.
 CREATE TABLE IF NOT EXISTS imports (
@@ -76,6 +93,18 @@ class MessageRef:
 class Warning:
     message_id: int
     text: str
+
+
+@dataclass(frozen=True)
+class Archived:
+    """An archived link: where it was posted, when it was archived, and why."""
+
+    key: str
+    raw_url: str
+    reason: str
+    archived_at: int
+    message_id: int
+    thread_id: int | None = None
 
 
 class Store:
@@ -132,7 +161,7 @@ class Store:
         """No history, warnings or imports yet: a brand-new database."""
         return not any(
             self.db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
-            for table in ("links", "hashtags", "warnings", "imports")
+            for table in ("links", "hashtags", "warnings", "imports", "archived")
         )
 
     def link_candidates(
@@ -238,6 +267,14 @@ class Store:
         ).fetchone()
         return row[0] if row else None
 
+    def message_raw_links(self, chat_id: int, message_id: int) -> dict[str, str]:
+        """A stored message's links as key -> raw url, in the order they appeared."""
+        rows = self.db.execute(
+            "SELECT url_key, raw_url FROM links WHERE chat_id = ? AND message_id = ? ORDER BY rowid",
+            (chat_id, message_id),
+        )
+        return dict(rows.fetchall())
+
     def link_warning_sources(self, chat_id: int, keys: list[str], after_message_id: int) -> list[int]:
         """Later messages that have a repeated-link warning and share one of ``keys``."""
         if not keys:
@@ -339,6 +376,82 @@ class Store:
                 "DELETE FROM warnings WHERE chat_id = ? AND source_message_id = ? AND kind = ?",
                 (chat_id, source_message_id, kind),
             )
+
+    # --- archived links --------------------------------------------------
+
+    _ARCHIVED = "url_key, raw_url, reason, archived_at, message_id, thread_id"
+
+    def archive_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        thread_id: int | None,
+        links: dict[str, str],
+        reason: str,
+        archived_at: int,
+        posted_at: int,
+        text: str,
+    ) -> None:
+        """Record every link of a post as archived, in one transaction (committed on return)."""
+        with self.db:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO archived VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                [
+                    (chat_id, key, message_id, thread_id, raw, reason, archived_at, posted_at, text)
+                    for key, raw in links.items()
+                ],
+            )
+
+    def archived_links(self, chat_id: int, keys: Iterable[str] | None = None) -> dict[str, Archived]:
+        """The links archived right now (all of them, or those among ``keys``), oldest first.
+
+        A link archived more than once is reported with its latest record.
+        """
+        rows = self.db.execute(
+            f"SELECT {self._ARCHIVED} FROM archived WHERE chat_id = ? AND unarchived_at IS NULL "
+            "ORDER BY archived_at, message_id",
+            (chat_id,),
+        )
+        found = {row[0]: Archived(*row) for row in rows}
+        return found if keys is None else {key: found[key] for key in keys if key in found}
+
+    def unarchive(self, chat_id: int, key: str, when: int) -> int:
+        """Make a link free to post again. Its records are kept, marked as undone; returns how many."""
+        with self.db:
+            return self.db.execute(
+                "UPDATE archived SET unarchived_at = ? WHERE chat_id = ? AND url_key = ? AND unarchived_at IS NULL",
+                (when, chat_id, key),
+            ).rowcount
+
+    def is_archived_post(self, chat_id: int, message_id: int) -> bool:
+        """Is this message a post whose links are (still) archived?"""
+        row = self.db.execute(
+            "SELECT 1 FROM archived WHERE chat_id = ? AND message_id = ? AND unarchived_at IS NULL LIMIT 1",
+            (chat_id, message_id),
+        ).fetchone()
+        return row is not None
+
+    def was_archived(self, chat_id: int, message_id: int) -> bool:
+        """Was this post archived at some point (even if its links were un-archived since)?"""
+        return (
+            self.db.execute(
+                "SELECT 1 FROM archived WHERE chat_id = ? AND message_id = ? LIMIT 1", (chat_id, message_id)
+            ).fetchone()
+            is not None
+        )
+
+    def archived_warning_sources(self, chat_id: int, keys: list[str]) -> list[int]:
+        """Messages that carry an archived-link warning and hold one of ``keys``."""
+        if not keys:
+            return []
+        marks = ",".join("?" * len(keys))
+        rows = self.db.execute(
+            "SELECT DISTINCT w.source_message_id FROM warnings w JOIN links l "
+            "ON l.chat_id = w.chat_id AND l.message_id = w.source_message_id "
+            f"WHERE w.chat_id = ? AND w.kind = 'archived' AND l.url_key IN ({marks}) ORDER BY w.source_message_id",
+            (chat_id, *keys),
+        )
+        return [row[0] for row in rows]
 
     # --- imports ---------------------------------------------------------
 

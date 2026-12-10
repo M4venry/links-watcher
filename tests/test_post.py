@@ -548,6 +548,85 @@ def test_mark_only_telegram_noticed_is_flagged_after_sending(run, tg):
     assert 'holds a link ending in "#" not spotted before sending' in err
 
 
+# --- links an admin archived with /archive -------------------------------
+
+ARCHIVED_AT = 1_797_000_000  # 2026-12-11 UTC
+
+
+@pytest.fixture
+def archive(store):
+    def _archive(url="https://example.com/tool", reason="out of date,\nsee the wiki", message_id=5):
+        key = normalize_url(url)
+        store.archive_message(CHAT_ID, message_id, 7, {key: url}, reason, ARCHIVED_AT, 1, "the old post")
+        return key
+
+    return _archive
+
+
+def test_archived_link_is_refused_with_its_date_and_reason(run, tg, store, archive):
+    archive()
+    code, out, err = run("Back again: http://www.example.com/tool/?ref=1 and https://fine.com")
+    assert code == 7 and out == "" and tg.requests == []
+    assert "archived link: http://www.example.com/tool/?ref=1 (archived on 2026-12-11: out of date, see the wiki)" in err
+    assert "fine.com" not in err and "--allow-archived" in err
+    assert store.all_message_ids(CHAT_ID) == []
+
+
+def test_archived_link_is_refused_in_a_dry_run_too(run, tg, archive):
+    archive(reason="")
+    code, out, err = run("example.com/tool", "--dry-run", tier="2")
+    assert code == 7 and out == "" and tg.requests == []
+    assert "(archived on 2026-12-11: no reason given)" in err
+
+
+def test_allow_archived_sends_it_anyway(run, tg, store, archive):
+    key = archive()
+    text = "Back: https://example.com/tool"
+    tg.script.append(ok(tg_message(82, text, entities=[("url", "https://example.com/tool")])))
+    code, out, err = run(text, "--allow-archived")
+    assert code == 0 and out == f"{LINK}/101/82\n"
+    assert "archived link: https://example.com/tool" in err  # still pointed out
+    assert store.message_links(CHAT_ID, 82) == [key]
+    assert list(store.archived_links(CHAT_ID)) == [key]  # posting it does not unarchive it
+
+
+def test_unarchived_link_can_be_posted_again(run, tg, store, archive):
+    store.unarchive(CHAT_ID, archive(), ARCHIVED_AT + 1)
+    code, _, err = run("https://example.com/tool", "--dry-run")
+    assert code == 0 and "archived link" not in err
+
+
+def test_archived_check_respects_the_design_reference_namespace(run, tg, archive):
+    archive("https://example.com/#")
+    assert run("https://example.com/", "--dry-run", "--topic", "42", tier=None)[0] == 0
+    assert run("https://example.com#", "--dry-run", "--topic", "42", tier=None)[0] == 7
+
+
+def test_archived_link_into_general_or_an_ignored_topic_is_not_checked(run, tg, monkeypatch, archive):
+    archive()
+    assert run("https://example.com/tool", "--dry-run", "--topic", "1", tier=None)[0] == 0  # General
+    monkeypatch.setenv("IGNORED_TOPIC_IDS", "101")
+    assert run("https://example.com/tool", "--dry-run")[0] == 0
+
+
+def test_archived_and_repeated_reports_both_and_refuses_for_the_archive(run, tg, store, archive):
+    key = archive()
+    store.save_message(CHAT_ID, 11, 7, {key: "https://example.com/tool"}, [], 1)  # another live copy
+    code, out, err = run("https://example.com/tool")
+    assert code == 7 and out == "" and "archived link:" in err
+    assert run("https://example.com/tool", "--allow-archived")[0] == 3  # the repeat is still refused
+    assert tg.requests == []
+
+
+def test_archived_link_only_telegram_noticed_is_flagged_after_sending(run, tg, archive):
+    archive("https://пример.example/x")
+    text = "see пример.example/x"  # our regex does not link bare non-ASCII domains, Telegram does
+    tg.script.append(ok(tg_message(83, text, entities=[("url", "пример.example/x")])))
+    code, out, err = run(text)
+    assert code == 0 and out == f"{LINK}/101/83\n"
+    assert "holds an archived link not spotted before sending" in err
+
+
 # --- "Watch out:" lines go out in bold ------------------------------------
 
 

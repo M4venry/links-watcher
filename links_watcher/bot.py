@@ -15,9 +15,20 @@ from telegram import Bot, BotCommand, LinkPreviewOptions, Message, MessageEntity
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from .checker import HashtagMode, Incoming, handle, list_hashtags, recheck, scan_repeats, sweep_all
+from .checker import (
+    HashtagMode,
+    Incoming,
+    archive_post,
+    handle,
+    list_archived,
+    list_hashtags,
+    recheck,
+    scan_repeats,
+    sweep_all,
+    unarchive_links,
+)
 from .import_export import import_archive_dir
-from .normalize import with_design_mark
+from .normalize import clickable_url, normalize_url, with_design_mark
 from .post import PostError, parse_tier_topics
 from .store import Store
 
@@ -123,7 +134,7 @@ class TelegramResponder:
             await self.bot.delete_message(chat_id, message_id)
             return True
         except TelegramError as err:  # e.g. older than 48h, or already gone
-            log.info("Could not delete warning %s (%s)", message_id, err)
+            log.info("Could not delete message %s (%s)", message_id, err)
             return False
 
 
@@ -139,10 +150,23 @@ def _allowed(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
     return True
 
 
+def _is_own_command(message: Message) -> bool:
+    """Does the message open with one of this bot's commands?
+
+    New command messages never get here (their handlers come first), but edited ones do, and
+    "/unarchive example.com" must not be taken for a post of that link.
+    """
+    first = next((e for e in message.entities or () if e.offset == 0), None)
+    if first is None or first.type != MessageEntity.BOT_COMMAND:
+        return False
+    name = (message.text or "")[1 : first.length].split("@", 1)[0].lower()
+    return name in {command for command, _ in COMMANDS}
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """New and edited messages go through the same path."""
     message = update.effective_message
-    if not message or not _allowed(context, message.chat.id):
+    if not message or not _allowed(context, message.chat.id) or _is_own_command(message):
         return
     async with context.bot_data["lock"]:
         await handle(
@@ -359,12 +383,16 @@ COMMANDS = [
     ("hashtags", "List every hashtag used in the topics, with how many posts use it"),
     ("hashtag_links", "List every hashtag with the web links posted under it"),
     ("hashtag_channel_links", "List every hashtag used in the topics, with a link to each post"),
+    ("archive", "Admins: reply to a post to archive its links and delete it; a reason may follow"),
+    ("unarchive", "Admins: make an archived link free to post again, /unarchive <link>"),
+    ("archived", "List the archived links, with the date and the reason"),
 ]
 
 HELP_TEXT = (
     "I reply when a message repeats a link posted before, or uses a hashtag nobody has used yet "
     "(General doesn't count). A link ending in a bare # is a design reference: those are only "
-    "compared with each other.\n\nCommands:\n"
+    "compared with each other. I also reply when a link an admin archived is posted again."
+    "\n\nCommands:\n"
     + "\n".join(f"/{name} - {description}" for name, description in COMMANDS)
 )
 
@@ -375,6 +403,151 @@ async def on_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not message or not _allowed(context, message.chat.id):
         return
     await TelegramResponder(context.bot, message).reply(HELP_TEXT)
+
+
+# --- /archive, /unarchive, /archived ---------------------------------------
+
+ARCHIVE_USAGE_TEXT = (
+    "Reply to the post you want archived with /archive, optionally followed by a reason "
+    "(/archive out of date). I record its links, then delete the post and your command. "
+    "The post must hold at least one link."
+)
+UNARCHIVE_USAGE_TEXT = "Say which link: /unarchive https://example.com/page"
+ADMINS_ONLY_TEXT = "Only the group's admins can do that."
+ARCHIVE_IGNORED_TOPIC_TEXT = "This topic is on my ignore list, so I archive nothing here."
+NOT_ARCHIVED_TEXT = "Not archived"
+UNARCHIVED_TEXT = "No longer archived"
+NOT_A_LINK_TEXT = "Not a link"
+ADMIN_STATUSES = ("creator", "administrator")
+
+
+async def is_admin(bot: Bot, message: Message) -> bool:
+    """Was the message sent by an admin of its group? Anonymous admins count.
+
+    An anonymous admin posts as the group itself (``sender_chat`` is the group). Anything that
+    can't be verified, like a failed lookup or a post made as a channel, is not an admin.
+    """
+    if message.sender_chat is not None:
+        return message.sender_chat.id == message.chat.id
+    if message.from_user is None:
+        return False
+    try:
+        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+    except TelegramError as err:
+        log.warning("Could not check whether user %s is an admin (%s)", message.from_user.id, err)
+        return False
+    return member.status in ADMIN_STATUSES
+
+
+def replied_post(message: Message) -> Message | None:
+    """The post a command replies to, or None if it replies to nothing.
+
+    In a topic, a message that replies to nothing still carries a ``reply_to_message``: the
+    service message that created the topic. That one is never a post (and must never be deleted).
+    """
+    post = message.reply_to_message
+    if post is None or post.forum_topic_created is not None:
+        return None
+    if message.is_topic_message and post.message_id == message.message_thread_id:
+        return None
+    return post
+
+
+async def _why_not_deleted(bot: Bot, chat_id: int) -> str:
+    """Why a delete failed, in words for the admin who has to do it by hand."""
+    try:
+        me = await bot.get_chat_member(chat_id, bot.id)
+    except TelegramError:
+        return "Telegram refused"
+    if me.status == "creator" or getattr(me, "can_delete_messages", False):
+        return "Telegram refused (it may not let bots delete posts older than 48 hours)"
+    return 'I am missing the "Delete messages" admin right'
+
+
+async def on_archive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/archive [reason], as a reply to a post: record its links as archived, then delete the post."""
+    message = update.effective_message
+    if not message or not _allowed(context, message.chat.id):
+        return
+    responder = TelegramResponder(context.bot, message)
+    store: Store = context.bot_data["store"]
+    if not await is_admin(context.bot, message):
+        await responder.reply(ADMINS_ONLY_TEXT)
+        return
+    post = replied_post(message)
+    if post is None:
+        await responder.reply(ARCHIVE_USAGE_TEXT)
+        return
+    incoming = to_incoming(post)
+    if store.is_ignored(incoming.thread_id):
+        await responder.reply(ARCHIVE_IGNORED_TOPIC_TEXT)
+        return
+    # One of my own replies (a warning, a listing) is not a post, whatever links it shows.
+    mine = post.from_user is not None and post.from_user.id == context.bot.id
+    if mine and not store.has_message(incoming.chat_id, incoming.message_id):
+        await responder.reply(ARCHIVE_USAGE_TEXT)
+        return
+    reason = ((message.text or "").split(None, 1) + [""])[1].strip()
+    async with context.bot_data["lock"]:
+        result = await archive_post(
+            store, responder, incoming, post.text or post.caption or "", reason, int(time.time())
+        )
+    if result is None:
+        await responder.reply(ARCHIVE_USAGE_TEXT)
+        return
+    links, deleted = result
+    log.info(
+        "Archived %d link(s) of message %s in chat %s (post deleted: %s)",
+        len(links), incoming.message_id, incoming.chat_id, deleted,
+    )
+    if deleted:
+        # The command goes too, so nothing is left behind. (If only the post could be deleted,
+        # which happens when it was one of my own, say what was done instead.)
+        if not await responder.delete(message.chat.id, message.message_id):
+            await responder.reply(f"Archived {len(links)} link(s) and deleted the post.")
+        return
+    why = await _why_not_deleted(context.bot, message.chat.id)
+    await responder.reply(
+        f"Archived {len(links)} link(s), and the record is kept, but I could not delete the post: {why}. "
+        "Please delete it by hand."
+    )
+
+
+async def on_unarchive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/unarchive <link> [<link> ...]: make archived links free to post again."""
+    message = update.effective_message
+    if not message or not _allowed(context, message.chat.id):
+        return
+    responder = TelegramResponder(context.bot, message)
+    if not await is_admin(context.bot, message):
+        await responder.reply(ADMINS_ONLY_TEXT)
+        return
+    words = (message.text or "").split()[1:]
+    if not words:
+        await responder.reply(UNARCHIVE_USAGE_TEXT)
+        return
+    keys = {word: normalize_url(word) for word in words}
+    chat = message.chat
+    async with context.bot_data["lock"]:
+        freed = await unarchive_links(
+            context.bot_data["store"], responder, chat.id, chat.username,
+            [key for key in keys.values() if key], int(time.time()),
+        )
+    lines = []
+    for word, key in keys.items():
+        verdict = NOT_A_LINK_TEXT if key is None else UNARCHIVED_TEXT if key in freed else NOT_ARCHIVED_TEXT
+        lines.append(f"{verdict}: {clickable_url(word) if key else word}")
+    await responder.reply("\n".join(lines))
+
+
+async def on_archived(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/archived: list the archived links with their date and reason."""
+    message = update.effective_message
+    if not message or not _allowed(context, message.chat.id):
+        return
+    responder = TelegramResponder(context.bot, message)
+    for text in list_archived(context.bot_data["store"], message.chat.id):
+        await responder.reply(text)
 
 
 # Telegram command names can't contain "-", so "/repeated-links" arrives as plain text.
@@ -502,6 +675,8 @@ def build_app(
             "hashtag_channel_links", on_hashtag_channel_links, filters=groups & filters.UpdateType.MESSAGE
         )
     )
+    for name, callback in (("archive", on_archive), ("unarchive", on_unarchive), ("archived", on_archived)):
+        app.add_handler(CommandHandler(name, callback, filters=groups & filters.UpdateType.MESSAGE))
     app.add_handler(
         MessageHandler(groups & (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE), on_message)
     )

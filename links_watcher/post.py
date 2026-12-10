@@ -1,7 +1,7 @@
 """Publish a message into a forum topic as the bot, and record it in the database.
 
     links-watcher post --tier {1,2,3} --text-file PATH [--dry-run] [--allow-duplicate]
-                       [--allow-design-reference]
+                       [--allow-design-reference] [--allow-archived]
     links-watcher post --topic ID --text-file -        # explicit topic, text from stdin
 
 Bots never receive their own messages, so a message sent here is also stored exactly as if the
@@ -16,6 +16,9 @@ A "#"-marked link aimed at a tier topic (a topic named in TIER_TOPICS) also stop
 (exit 6): design references don't belong there, and the bot would answer such a message with a
 warning. ``--allow-design-reference`` sends it anyway.
 
+A link an admin archived with /archive stops the post as well (exit 7), with the date and the
+reason of the archiving. ``--allow-archived`` sends it anyway.
+
 The text goes out as plain text (no parse_mode, so nothing in it ever needs escaping), with one
 piece of formatting: a line starting with "Watch out:" is sent in bold, through a message entity.
 
@@ -29,6 +32,7 @@ else goes to stderr. Exit codes:
     4  SENT, but recording it in the database failed
     5  unknown: the connection failed mid-request, the message may or may not be there
     6  not sent: a "#"-marked link (a design reference) in a post for a tier topic
+    7  not sent: a link in the text was archived by an admin
 
 Configuration comes from the environment, the same variables the bot uses (BOT_TOKEN,
 ALLOWED_CHAT_IDS, DB_PATH, IGNORED_TOPIC_IDS) plus TIER_TOPICS. A ``.env`` file in the current folder fills in
@@ -53,7 +57,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .checker import marked_links, message_link, normalize_all
+from .checker import NO_REASON_TEXT, archive_date, marked_links, message_link, normalize_all
 from .normalize import is_design_reference, with_design_mark
 from .store import GENERAL_TOPIC_ID, MessageRef, Store
 
@@ -64,7 +68,7 @@ MAX_ATTEMPTS = 5  # sends tried while Telegram keeps answering 429
 MAX_RETRY_WAIT = 300  # a longer flood wait is reported instead of slept through
 TIERS = (1, 2, 3)
 
-EXIT_OK, EXIT_ERROR, EXIT_DUPLICATE, EXIT_NOT_RECORDED, EXIT_UNKNOWN, EXIT_MARKED = 0, 1, 3, 4, 5, 6
+EXIT_OK, EXIT_ERROR, EXIT_DUPLICATE, EXIT_NOT_RECORDED, EXIT_UNKNOWN, EXIT_MARKED, EXIT_ARCHIVED = 0, 1, 3, 4, 5, 6, 7
 
 
 class PostError(Exception):
@@ -385,7 +389,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Publish a plain-text message into a forum topic as the bot, and record it in the database.",
         epilog="stdout: the t.me link of the new message, on success only. "
         "Exit codes: 0 ok, 1 not sent, 2 bad usage, 3 duplicate link (not sent), "
-        "4 sent but not recorded, 5 unknown whether sent, 6 #-marked link for a tier topic (not sent).",
+        "4 sent but not recorded, 5 unknown whether sent, 6 #-marked link for a tier topic (not sent), "
+        "7 archived link (not sent).",
     )
     parser.add_argument("--tier", type=int, choices=TIERS, help="post to this tier's topic (looked up in TIER_TOPICS)")
     parser.add_argument("--topic", type=int, metavar="ID", help="post to this forum topic id; overrides --tier")
@@ -398,6 +403,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-design-reference",
         action="store_true",
         help="post into a tier topic even if a link ends in a bare # (the mark of a design reference)",
+    )
+    parser.add_argument(
+        "--allow-archived", action="store_true", help="post even if a link in the text was archived by an admin"
     )
     return parser
 
@@ -442,6 +450,17 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 f'refused, {len(marks)} link(s) ending in "#" do not belong in a tier topic; nothing sent '
                 '(remove the "#", or --allow-design-reference overrides)',
                 EXIT_MARKED,
+            )
+        # A link an admin archived: the bot answers those with a warning too.
+        archived = {} if unchecked else store.archived_links(chat_id, keys)
+        for key, entry in archived.items():
+            reason = " ".join(entry.reason.split()) or NO_REASON_TEXT
+            say(f"archived link: {keys[key]} (archived on {archive_date(entry.archived_at)}: {reason})")
+        if archived and not args.allow_archived:
+            raise PostError(
+                f"refused, {len(archived)} link(s) were archived by an admin; nothing sent "
+                "(--allow-archived overrides)",
+                EXIT_ARCHIVED,
             )
         if copies and not args.allow_duplicate:
             raise PostError(
@@ -490,6 +509,11 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                     say(f"warning: the sent message repeats a link not spotted before sending: {key}")
         if bold and not any(entity.get("type") == "bold" for entity in message.get("entities") or []):
             say("warning: Telegram did not keep the bold formatting of the message")
+        with contextlib.suppress(sqlite3.Error):
+            sent_keys = normalize_all(*extract_from_message(message))[0]
+            for key in {} if unchecked else store.archived_links(chat_id, sent_keys):
+                if key not in archived:
+                    say(f"warning: the sent message holds an archived link not spotted before sending: {key}")
         if in_tier:
             for key in marked_links(normalize_all(*extract_from_message(message))[0]):
                 if key not in marks:
