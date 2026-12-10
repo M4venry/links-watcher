@@ -6,3 +6,5 @@ __pycache__/
 *.egg-info/
 result.json
 archive/
+# Telegram Desktop chat exports: private, never commit
+ChatExport*/
