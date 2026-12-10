@@ -154,6 +154,10 @@ links-watcher post --topic ID --text-file -      # explicit topic id; "-" reads 
   up in `TIER_TOPICS`; `--topic ID` overrides it and needs no `TIER_TOPICS`.
 - The text is sent as-is: plain text (no Markdown/HTML), link previews off, UTF-8. More than
   4096 characters is an error; it is never split.
+- One piece of formatting: every line that starts with `Watch out:` is sent in **bold**, the
+  whole line. This is done with a message entity, not Markdown, so the text stays plain and no
+  character in it (`*`, `_`, `<`, ...) needs escaping. Links and hashtags on such a line are
+  detected and stored as usual. `--dry-run` lists the lines that would be bold.
 - **Before sending**, the links in the text are compared with the database, by the same rules as
   everywhere else. If one is already stored, nothing is sent, the earlier posts are listed and the
   exit code is 3. `--allow-duplicate` posts anyway. Hashtags no topic has used yet are listed too.
