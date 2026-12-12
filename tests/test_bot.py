@@ -11,6 +11,8 @@ from telegram.ext import CommandHandler
 from links_watcher.bot import (
     ADMINS_ONLY_TEXT,
     ARCHIVE_IGNORED_TOPIC_TEXT,
+    ARCHIVE_NO_LINK_TEXT,
+    ARCHIVE_OWN_REPLY_TEXT,
     ARCHIVE_USAGE_TEXT,
     COMMANDS,
     UNARCHIVE_USAGE_TEXT,
@@ -860,8 +862,14 @@ def test_archive_in_a_topic_never_takes_the_topic_itself_for_the_post(command, s
 def test_archive_of_a_post_without_links_changes_nothing(command, send, store, bot):
     send(10, ["no link here ", ("hashtag", "#tools")], thread_id=3, forum=True)
     command("on_archive", "/archive", reply_to=post_message(10, ["no link here ", ("hashtag", "#tools")]), thread_id=3)
-    assert bot.replies == [ARCHIVE_USAGE_TEXT] and bot.deleted == []
+    assert bot.replies == [ARCHIVE_NO_LINK_TEXT] and bot.deleted == []
+    assert bot.replies == ["That post holds no link, so there is nothing to archive."]
     assert store.archived_links(CHAT_ID) == {} and store.has_message(CHAT_ID, 10)
+
+
+def test_archive_of_a_post_the_bot_never_saw_and_without_links_says_so(command, store, bot):
+    command("on_archive", "/archive", reply_to=post_message(10, ["just words"]), thread_id=3)
+    assert bot.replies == [ARCHIVE_NO_LINK_TEXT] and bot.deleted == [] and store.is_empty()
 
 
 def test_archive_keeps_the_record_when_the_bot_may_not_delete(command, posted, store, bot):
@@ -930,7 +938,8 @@ def test_archive_ignores_the_bots_own_replies_but_takes_its_own_posts(command, s
     warning._unfreeze()
     warning.from_user = me
     command("on_archive", "/archive", reply_to=warning, thread_id=3)
-    assert bot.replies == [ARCHIVE_USAGE_TEXT] and store.archived_links(CHAT_ID) == {} and bot.deleted == []
+    assert bot.replies == [ARCHIVE_OWN_REPLY_TEXT] and store.archived_links(CHAT_ID) == {} and bot.deleted == []
+    assert bot.replies == ["That is one of my own replies, not a post, so there is nothing to archive."]
 
     own = post_message(21, [("url", "posted-by-bot.com")])  # sent with `links-watcher post`, so it is tracked
     own._unfreeze()
@@ -938,6 +947,131 @@ def test_archive_ignores_the_bots_own_replies_but_takes_its_own_posts(command, s
     store.save_message(CHAT_ID, 21, 3, {"posted-by-bot.com": "posted-by-bot.com"}, [], 1)
     command("on_archive", "/archive", reply_to=own, thread_id=3)
     assert list(store.archived_links(CHAT_ID)) == ["posted-by-bot.com"] and bot.deleted == [21, 500]
+
+
+# A second /archive on a post that is already archived (the bot could not delete it the first time).
+
+ALREADY = (
+    "This post's link is already archived (2026-12-11: out of date), but I can't delete it: "
+    "Telegram won't let me delete posts older than 48 hours. Please delete it by hand."
+)
+
+
+def archived_rows(store):
+    return store.db.execute("SELECT url_key, reason, archived_at FROM archived ORDER BY rowid").fetchall()
+
+
+def bot_post(store, message_id=21):
+    """A post sent with `links-watcher post`: written by the bot, and tracked."""
+    own = post_message(message_id, [("url", "posted-by-bot.com")])
+    own._unfreeze()
+    own.from_user = User(id=BOT_ID, first_name="bot", is_bot=True)
+    store.save_message(CHAT_ID, message_id, 3, {"posted-by-bot.com": "posted-by-bot.com"}, [], 1)
+    return own
+
+
+def test_archive_again_of_the_bots_own_post_says_it_is_archived_and_cannot_be_deleted(
+    command, store, bot, monkeypatch, caplog
+):
+    from links_watcher import bot as bot_module
+
+    own = bot_post(store, 4000)  # an id the fake bot does not take for one of its replies
+    bot.too_old.add(4000)
+    command("on_archive", "/archive out of date", reply_to=own, thread_id=3)
+    assert not store.has_message(CHAT_ID, 4000)  # no rows left: it must not be taken for a reply of the bot
+    bot.replies.clear()
+    monkeypatch.setattr(bot_module.time, "time", lambda: DAY + 86400)
+    with caplog.at_level("INFO", logger="links_watcher"):
+        command("on_archive", "/archive another reason", reply_to=own, thread_id=3, message_id=501)
+    assert bot.replies == [ALREADY] and bot.posts_deleted == []
+    assert archived_rows(store) == [("posted-by-bot.com", "out of date", DAY)]  # no second record
+    assert "/archive could not delete the post: message 4000" in caplog.text
+
+
+def test_archive_again_of_a_persons_post_keeps_the_first_date_and_reason(command, posted, store, bot, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    bot.too_old.add(10)
+    post = posted()
+    command("on_archive", "/archive", reply_to=post, thread_id=3)
+    bot.replies.clear()
+    monkeypatch.setattr(bot_module.time, "time", lambda: DAY + 86400)
+    command("on_archive", "/archive a later reason", reply_to=post, thread_id=3, message_id=501)
+    assert bot.replies == [
+        "This post's links are already archived (2026-12-11), but I can't delete it: "
+        "Telegram won't let me delete posts older than 48 hours. Please delete it by hand."
+    ]
+    assert archived_rows(store) == [("example.com/tool", "", DAY), ("b.com/x", "", DAY)]
+
+
+def test_archive_again_deletes_the_post_and_the_command_when_telegram_now_allows_it(command, posted, store, bot):
+    bot.too_old.add(10)
+    post = posted()
+    command("on_archive", "/archive gone", reply_to=post, thread_id=3)
+    bot.replies.clear()
+    bot.too_old.clear()
+    command("on_archive", "/archive", reply_to=post, thread_id=3, message_id=501)
+    assert bot.replies == [] and bot.posts_deleted == [10, 501]
+    assert [row[1:] for row in archived_rows(store)] == [("gone", DAY)] * 2
+
+
+def test_archive_again_without_the_delete_right_names_that_instead(command, posted, store, bot):
+    bot.can_delete = False
+    post = posted(parts=[("url", "a.com")])
+    command("on_archive", "/archive", reply_to=post, thread_id=3)
+    bot.replies.clear()
+    command("on_archive", "/archive", reply_to=post, thread_id=3, message_id=501)
+    assert bot.replies == [
+        "This post's link is already archived (2026-12-11), but I can't delete it: "
+        'I am missing the "Delete messages" admin right. Please delete it by hand.'
+    ]
+
+
+def test_archive_again_records_only_the_links_not_archived_yet(command, posted, store, bot, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    bot.too_old.add(10)
+    command("on_archive", "/archive first", reply_to=posted(parts=[("url", "a.com")]), thread_id=3)
+    bot.replies.clear()
+    monkeypatch.setattr(bot_module.time, "time", lambda: DAY + 86400)
+    edited = post_message(10, [("url", "a.com"), " ", ("url", "b.com")])  # a link was added to the post since
+    command("on_archive", "/archive second", reply_to=edited, thread_id=3, message_id=501)
+    assert archived_rows(store) == [("a.com", "first", DAY), ("b.com", "second", DAY + 86400)]
+    (reply,) = bot.replies
+    assert reply.startswith("Archived 1 link(s), and the record is kept, but I could not delete the post")
+
+
+def test_archive_of_a_post_whose_links_were_unarchived_records_them_again(command, posted, store, bot, monkeypatch):
+    from links_watcher import bot as bot_module
+
+    bot.too_old.add(10)
+    post = posted(parts=[("url", "a.com")])
+    command("on_archive", "/archive first", reply_to=post, thread_id=3)
+    store.unarchive(CHAT_ID, "a.com", DAY + 1)
+    monkeypatch.setattr(bot_module.time, "time", lambda: DAY + 86400)
+    command("on_archive", "/archive second", reply_to=post, thread_id=3, message_id=501)
+    assert [(r.reason, r.archived_at) for r in store.archived_links(CHAT_ID).values()] == [("second", DAY + 86400)]
+
+
+@pytest.mark.parametrize(
+    "case, logged",
+    [
+        ("not a reply", "/archive turned down (not a reply to a post): message 500"),
+        ("no link", "/archive turned down (no link in the post): message 10"),
+        ("own reply", "/archive turned down (one of my own replies): message 20"),
+    ],
+)
+def test_archive_logs_why_it_was_turned_down_without_the_text(command, store, bot, caplog, case, logged):
+    reply_to = None
+    if case == "no link":
+        reply_to = post_message(10, ["secret words"])
+    elif case == "own reply":
+        reply_to = post_message(20, ["secret words ", ("url", "a.com")])
+        reply_to._unfreeze()
+        reply_to.from_user = User(id=BOT_ID, first_name="bot", is_bot=True)
+    with caplog.at_level("INFO", logger="links_watcher"):
+        command("on_archive", "/archive", reply_to=reply_to, thread_id=3)
+    assert logged in caplog.text and "secret" not in caplog.text
 
 
 def test_archive_removes_the_warnings_that_hung_on_the_post(command, send, store, tg, bot):

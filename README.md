@@ -103,10 +103,15 @@ edited or removed when the message is edited, and not brought back by an unrelat
   refuses the deletion (bots may not be able to delete a post older than 48 hours), the archive
   record is kept, and the bot says so and asks for the post to be deleted by hand. In that case
   the post and the `/archive` message both stay until someone removes them.
-- **Usage errors change nothing.** `/archive` that is not a reply, or a reply to a message with
-  no link in it, or to one of the bot's own replies, only gets a line saying how to use it. In
-  a topic, a message that replies to nothing technically "replies" to the message that created
-  the topic; the bot knows that and never touches it.
+- **Archiving the same post again.** If the post is still there because the bot could not
+  delete it, a second `/archive` on it records nothing new: the first date and reason stay. The
+  bot only tries the deletion again, and if Telegram still refuses it says the link is already
+  archived, with that date and reason, and asks for the post to be deleted by hand.
+- **When there is nothing to archive, nothing changes, and the bot says why.** `/archive` that
+  is not a reply gets a line saying how to use it; a reply to a message with no link in it is
+  told that the post holds no link; a reply to one of the bot's own replies is told that it is
+  not a post. In a topic, a message that replies to nothing technically "replies" to the
+  message that created the topic; the bot knows that and never touches it.
 - **Undo.** `/unarchive example.com/page` makes the link free again, and removes or edits the
   *Archived link found!* replies already given for it. It does not bring the deleted post back
   (its text stays in the archive record). The link is matched by the usual
