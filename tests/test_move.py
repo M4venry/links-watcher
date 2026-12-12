@@ -11,7 +11,7 @@ from test_manage import CHAT, DONE, TOO_OLD, methods, posted, run  # noqa: F401
 from test_post import CHAT_ID, LINK, db_path, flood, ok, refused, store, tg, tg_message  # noqa: F401
 
 A, B = "https://example.com/a", "https://example.com/b"
-TEXT = f"Tool {A} #tools\nWatch out: beta"
+TEXT = f"Tool {A} #tools\nNote: beta"
 OLD, NEW = f"{LINK}/101/5", f"{LINK}/102/60"  # tier 1 is topic 101, tier 2 is topic 102
 NOTE = f"Moved to tier 2: {NEW}"
 
@@ -31,7 +31,7 @@ def test_move_sends_the_copy_records_it_then_deletes_the_original(run, tg, store
     assert methods(tg) == ["getChat", "sendMessage", "deleteMessage"]  # the copy first, the removal after
     sent = tg.requests[1]
     assert sent["text"] == TEXT and sent["message_thread_id"] == 102 and "parse_mode" not in sent
-    assert sent["entities"] == [{"type": "bold", "offset": TEXT.index("Watch"), "length": 15}]  # as post formats it
+    assert sent["entities"] == [{"type": "bold", "offset": TEXT.index("Note"), "length": 10}]  # as post formats it
     assert tg.requests[2]["message_id"] == 5
     # The copy is the post now; the original is forgotten.
     assert store.message_links(CHAT_ID, 60) == ["example.com/a"] and store.message_topic(CHAT_ID, 60) == 102
@@ -148,7 +148,7 @@ def test_move_dry_run_changes_nothing(run, tg, store, posted):
     posted(5, TEXT)
     code, out, err = run("move", "5", "--tier", "2", "--dry-run")
     assert code == 0 and out == "" and "would send a copy, then remove the original" in err
-    assert "bold line: Watch out: beta" in err and unchanged(tg, store)
+    assert "bold line: Note: beta" in err and unchanged(tg, store)
 
 
 def test_move_sends_nothing_if_telegram_refuses_the_copy(run, tg, store, posted):

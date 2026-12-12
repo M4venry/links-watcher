@@ -627,7 +627,7 @@ def test_archived_link_only_telegram_noticed_is_flagged_after_sending(run, tg, a
     assert "holds an archived link not spotted before sending" in err
 
 
-# --- "Watch out:" lines go out in bold ------------------------------------
+# --- "Note:" lines (and the older "Watch out:") go out in bold -----------
 
 
 def bold(text, line):
@@ -643,6 +643,16 @@ def test_bold_entities_cover_each_watch_out_line():
     assert [post.entity_text(text, e) for e in entities] == ["Watch out: breaking change 👀", "Watch out: second one"]
 
 
+def test_bold_entities_cover_each_note_line():
+    text = "Intro 🎉 line\nNote: breaking change 👀\nmore text\n  Note: second one \nWatch out: older wording"
+    entities = post.bold_entities(text)
+    lines = ["Note: breaking change 👀", "Note: second one", "Watch out: older wording"]
+    assert entities == [bold(text, line) for line in lines]
+    assert entities[0] == {"type": "bold", "offset": 14, "length": 24}  # the emoji count as 2 units each
+    assert [post.entity_text(text, e) for e in entities] == lines
+    assert post.bold_entities("Note:") == [{"type": "bold", "offset": 0, "length": 5}]
+
+
 def test_bold_entity_leaves_out_the_whitespace_around_the_line():
     text = "first\n  Watch out: indented  \nlast"
     assert post.bold_entities(text) == [bold(text, "Watch out: indented")]
@@ -655,7 +665,8 @@ def test_whole_message_can_be_one_bold_line():
 
 @pytest.mark.parametrize(
     "text",
-    ["", "nothing special", "Please Watch out: mid-line", "watch out: lower case", "Watch out - no colon", "Watchout: x"],
+    ["", "nothing special", "Please Watch out: mid-line", "watch out: lower case", "Watch out - no colon", "Watchout: x"]
+    + ["Please Note: mid-line", "note: lower case", "Note - no colon", "Notes: x", "Footnote: x", "NOTE: x"],
 )
 def test_other_lines_are_not_bold(text):
     assert post.bold_entities(text) == []
@@ -677,6 +688,17 @@ def test_watch_out_line_is_sent_bold_as_an_entity_in_plain_text(run, tg):
             "entities": [bold(text, line)],
         }
     ]  # and still no parse_mode
+    assert f"bold line: {line}" in err
+
+
+def test_note_line_is_sent_bold_as_an_entity_in_plain_text(run, tg):
+    text = "Release 2.0 🎉\nNote: config.yml moved, see https://example.com/a #Breaking\nEnjoy"
+    line = "Note: config.yml moved, see https://example.com/a #Breaking"
+    entities = [("bold", line), ("url", "https://example.com/a"), ("hashtag", "#Breaking")]
+    tg.script.append(ok(tg_message(94, text, entities=entities)))
+    code, out, err = run(text)
+    assert code == 0 and out == f"{LINK}/101/94\n"
+    assert tg.requests[0]["entities"] == [bold(text, line)] and "parse_mode" not in tg.requests[0]
     assert f"bold line: {line}" in err
 
 
@@ -703,14 +725,14 @@ def test_message_without_a_watch_out_line_carries_no_entities(run, tg):
 
 
 def test_dry_run_says_which_lines_will_be_bold(run, tg, store):
-    code, out, err = run("Hello\r\nWatch out: one\r\nplain\r\nWatch out: two 🎉\r\n", "--dry-run")
+    code, out, err = run("Hello\r\nNote: one\r\nplain\r\nWatch out: two 🎉\r\nNote: three\r\n", "--dry-run")
     assert code == 0 and out == ""
-    assert "bold line: Watch out: one\n" in err and "bold line: Watch out: two 🎉\n" in err
-    assert "2 line(s) in bold" in err
+    assert "bold line: Note: one\n" in err and "bold line: Watch out: two 🎉\n" in err
+    assert "bold line: Note: three\n" in err and "3 line(s) in bold" in err
     assert tg.requests == [] and store.is_empty()
 
     _, _, err = run("Hello", "--dry-run")
-    assert "bold lines: none" in err and "0 line(s) in bold" in err
+    assert 'bold lines: none (no line starts with "Note:")' in err and "0 line(s) in bold" in err
 
 
 def test_bold_that_telegram_dropped_is_pointed_out(run, tg):

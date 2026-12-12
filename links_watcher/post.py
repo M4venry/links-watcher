@@ -30,7 +30,8 @@ paced to Telegram's limit for one group, each link is printed the moment its mes
 the first failure stops the batch with a line saying where to pick up (``--start N``).
 
 The text goes out as plain text (no parse_mode, so nothing in it ever needs escaping), with one
-piece of formatting: a line starting with "Watch out:" is sent in bold, through a message entity.
+piece of formatting: a line starting with "Note:" (or "Watch out:", the older wording) is sent in
+bold, through a message entity.
 
 Output: stdout carries one line per message sent and nothing else, the t.me link of the new
 message. Everything else goes to stderr. Exit codes:
@@ -276,11 +277,13 @@ def read_batch(source: str, target_keys: tuple[str, ...] = ("tier", "topic")) ->
     return items
 
 
-BOLD_PREFIX = "Watch out:"  # a line starting with this is sent in bold
+# A line starting with one of these is sent in bold. "Note:" is the wording to use; "Watch out:"
+# is the older one, kept so that earlier texts still come out bold when sent again.
+BOLD_PREFIXES = ("Note:", "Watch out:")
 
 
 def bold_entities(text: str) -> list[dict]:
-    """A bold entity for every line of ``text`` that starts with "Watch out:" (indentation aside).
+    """A bold entity for every line of ``text`` that starts with a bold prefix (indentation aside).
 
     Formatting by entity instead of by parse_mode keeps the text plain: no character in it can be
     taken for markup. Offsets and lengths are in UTF-16 code units, as the Bot API counts them,
@@ -290,7 +293,7 @@ def bold_entities(text: str) -> list[dict]:
     offset = 0  # UTF-16 units before the current line
     for line in text.split("\n"):
         body = line.strip()
-        if body.startswith(BOLD_PREFIX):
+        if body.startswith(BOLD_PREFIXES):
             indent = utf16_len(line[: len(line) - len(line.lstrip())])
             entities.append({"type": "bold", "offset": offset + indent, "length": utf16_len(body)})
         offset += utf16_len(line) + 1  # the line and its "\n"
@@ -616,7 +619,7 @@ def check_text(
         for entity in bold:
             note(f"bold line: {entity_text(text, entity)}")
         if not bold:
-            note(f'bold lines: none (no line starts with "{BOLD_PREFIX}")')
+            note(f'bold lines: none (no line starts with "{BOLD_PREFIXES[0]}")')
     return Checked(topic, text, keys, tags, bold, unchecked, in_tier, marks, archived, error)
 
 
