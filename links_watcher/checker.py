@@ -155,9 +155,14 @@ def archive_date(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d")
 
 
-def _reason(record: Archived) -> str:
+def short_reason(record: Archived) -> str:
+    """The reason on one line, cut to what a reply can quote; empty if none was given."""
     reason = " ".join(record.reason.split())
-    return (reason[: MAX_REASON_LEN - 1] + "…" if len(reason) > MAX_REASON_LEN else reason) or NO_REASON_TEXT
+    return reason[: MAX_REASON_LEN - 1] + "…" if len(reason) > MAX_REASON_LEN else reason
+
+
+def _reason(record: Archived) -> str:
+    return short_reason(record) or NO_REASON_TEXT
 
 
 def archived_text(links: dict[str, str], archived: dict[str, Archived]) -> str:
@@ -506,16 +511,22 @@ async def archive_post(
 ) -> tuple[dict[str, str], bool] | None:
     """Archive a post: record its links, drop it from the live data, then delete the message.
 
-    Returns (the archived links as key -> raw url, whether the message could be deleted), or None
-    if the post holds no link (nothing is changed then). The record is committed before anything
-    is deleted, and it stays if Telegram refuses the deletion: the caller then has to say so.
+    Returns (the links recorded now as key -> raw url, whether the message could be deleted), or
+    None if the post holds no link and none of its links is archived (nothing is changed then).
+    A link of this post that is already archived keeps its record, with its date and reason, so
+    a second /archive on a post that could not be deleted records nothing and only tries the
+    deletion again. The record is committed before anything is deleted, and it stays if Telegram
+    refuses the deletion: the caller then has to say so.
     """
     keys, _tags = normalize_all(post.urls, post.hashtags)
-    if not keys:
+    recorded = store.post_archived(post.chat_id, post.message_id)
+    if not keys and not recorded:
         return None
-    store.archive_message(
-        post.chat_id, post.message_id, post.thread_id, keys, reason, now, post.created_at, text
-    )
+    keys = {key: raw for key, raw in keys.items() if key not in recorded}
+    if keys:
+        store.archive_message(
+            post.chat_id, post.message_id, post.thread_id, keys, reason, now, post.created_at, text
+        )
     # Out of the live data: its links are no copies any more, and the warnings that replied to it
     # or pointed at it are removed or re-pointed, exactly as for a post found deleted.
     checker = Checker(store, responder, post.chat_id, post.chat_username, forum=post.forum)

@@ -18,6 +18,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 from .checker import (
     HashtagMode,
     Incoming,
+    archive_date,
     archive_post,
     handle,
     list_archived,
@@ -25,13 +26,14 @@ from .checker import (
     recheck,
     says_message_missing,
     scan_repeats,
+    short_reason,
     sweep_all,
     unarchive_links,
 )
 from .import_export import import_archive_dir
 from .normalize import clickable_url, normalize_url, with_design_mark
 from .post import PostError, parse_tier_topics
-from .store import Store
+from .store import Archived, Store
 
 log = logging.getLogger("links_watcher")
 
@@ -458,6 +460,8 @@ ARCHIVE_USAGE_TEXT = (
     "(/archive out of date). I record its links, then delete the post and your command. "
     "The post must hold at least one link."
 )
+ARCHIVE_OWN_REPLY_TEXT = "That is one of my own replies, not a post, so there is nothing to archive."
+ARCHIVE_NO_LINK_TEXT = "That post holds no link, so there is nothing to archive."
 UNARCHIVE_USAGE_TEXT = "Say which link: /unarchive https://example.com/page"
 ADMINS_ONLY_TEXT = "Only the group's admins can do that."
 ARCHIVE_IGNORED_TOPIC_TEXT = "This topic is on my ignore list, so I archive nothing here."
@@ -499,15 +503,31 @@ def replied_post(message: Message) -> Message | None:
     return post
 
 
-async def _why_not_deleted(bot: Bot, chat_id: int) -> str:
-    """Why a delete failed, in words for the admin who has to do it by hand."""
+async def _why_not_deleted(bot: Bot, chat_id: int, *, too_old: str) -> str:
+    """Why a delete failed, in words for the admin who has to do it by hand.
+
+    ``too_old``: what to say when the bot has the right to delete, so that the likely cause is
+    Telegram's limit on posts older than 48 hours.
+    """
     try:
         me = await bot.get_chat_member(chat_id, bot.id)
     except TelegramError:
         return "Telegram refused"
     if me.status == "creator" or getattr(me, "can_delete_messages", False):
-        return "Telegram refused (it may not let bots delete posts older than 48 hours)"
+        return too_old
     return 'I am missing the "Delete messages" admin right'
+
+
+def _already_archived(records: dict[str, Archived]) -> str:
+    """ "link is already archived (2026-12-31: reason)", from a post's records (the oldest one's date)."""
+    first = next(iter(records.values()))
+    when, reason = archive_date(first.archived_at), short_reason(first)
+    subject = "link is" if len(records) == 1 else "links are"
+    return f"{subject} already archived ({when}: {reason})" if reason else f"{subject} already archived ({when})"
+
+
+def _turned_down(case: str, message_id: int, chat_id: int) -> None:
+    log.info("/archive turned down (%s): message %s in chat %s", case, message_id, chat_id)
 
 
 async def on_archive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -518,20 +538,27 @@ async def on_archive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     responder = TelegramResponder(context.bot, message)
     store: Store = context.bot_data["store"]
     if not await is_admin(context.bot, message):
+        _turned_down("not an admin", message.message_id, message.chat.id)
         await responder.reply(ADMINS_ONLY_TEXT)
         return
     post = replied_post(message)
     if post is None:
+        _turned_down("not a reply to a post", message.message_id, message.chat.id)
         await responder.reply(ARCHIVE_USAGE_TEXT)
         return
     incoming = to_incoming(post)
     if store.is_ignored(incoming.thread_id):
+        _turned_down("ignored topic", incoming.message_id, incoming.chat_id)
         await responder.reply(ARCHIVE_IGNORED_TOPIC_TEXT)
         return
+    # A post archived before that could not be deleted then: it has left the live data, so this
+    # comes before the check below, which would take one of my own posts for one of my replies.
+    already = store.post_archived(incoming.chat_id, incoming.message_id)
     # One of my own replies (a warning, a listing) is not a post, whatever links it shows.
     mine = post.from_user is not None and post.from_user.id == context.bot.id
-    if mine and not store.has_message(incoming.chat_id, incoming.message_id):
-        await responder.reply(ARCHIVE_USAGE_TEXT)
+    if mine and not already and not store.has_message(incoming.chat_id, incoming.message_id):
+        _turned_down("one of my own replies", incoming.message_id, incoming.chat_id)
+        await responder.reply(ARCHIVE_OWN_REPLY_TEXT)
         return
     reason = ((message.text or "").split(None, 1) + [""])[1].strip()
     async with context.bot_data["lock"]:
@@ -539,20 +566,39 @@ async def on_archive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             store, responder, incoming, post.text or post.caption or "", reason, int(time.time())
         )
     if result is None:
-        await responder.reply(ARCHIVE_USAGE_TEXT)
+        _turned_down("no link in the post", incoming.message_id, incoming.chat_id)
+        await responder.reply(ARCHIVE_NO_LINK_TEXT)
         return
-    links, deleted = result
+    links, deleted = result  # the links recorded now: none, if they all were archived already
     log.info(
-        "Archived %d link(s) of message %s in chat %s (post deleted: %s)",
-        len(links), incoming.message_id, incoming.chat_id, deleted,
+        "Archived %d link(s) of message %s in chat %s (already archived: %d, post deleted: %s)",
+        len(links), incoming.message_id, incoming.chat_id, len(already), deleted,
     )
     if deleted:
         # The command goes too, so nothing is left behind. (If only the post could be deleted,
         # which happens when it was one of my own, say what was done instead.)
         if not await responder.delete(message.chat.id, message.message_id):
-            await responder.reply(f"Archived {len(links)} link(s) and deleted the post.")
+            if links:
+                await responder.reply(f"Archived {len(links)} link(s) and deleted the post.")
+            else:
+                await responder.reply(f"Deleted the post. Its {_already_archived(already)}.")
         return
-    why = await _why_not_deleted(context.bot, message.chat.id)
+    log.info(
+        "/archive could not delete the post: message %s in chat %s", incoming.message_id, incoming.chat_id
+    )
+    if not links:
+        why = await _why_not_deleted(
+            context.bot, message.chat.id, too_old="Telegram won't let me delete posts older than 48 hours"
+        )
+        await responder.reply(
+            f"This post's {_already_archived(already)}, but I can't delete it: {why}. Please delete it by hand."
+        )
+        return
+    why = await _why_not_deleted(
+        context.bot,
+        message.chat.id,
+        too_old="Telegram refused (it may not let bots delete posts older than 48 hours)",
+    )
     await responder.reply(
         f"Archived {len(links)} link(s), and the record is kept, but I could not delete the post: {why}. "
         "Please delete it by hand."

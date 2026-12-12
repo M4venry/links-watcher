@@ -571,6 +571,15 @@ class Store:
                 (when, chat_id, key),
             ).rowcount
 
+    def post_archived(self, chat_id: int, message_id: int) -> dict[str, Archived]:
+        """The records of one post's links that are archived right now, oldest first."""
+        rows = self.db.execute(
+            f"SELECT {self._ARCHIVED} FROM archived WHERE chat_id = ? AND message_id = ? "
+            "AND unarchived_at IS NULL ORDER BY archived_at, rowid",
+            (chat_id, message_id),
+        )
+        return {row[0]: Archived(*row) for row in rows}
+
     def is_archived_post(self, chat_id: int, message_id: int) -> bool:
         """Is this message a post whose links are (still) archived?"""
         row = self.db.execute(
