@@ -83,14 +83,14 @@ def test_a_public_groups_own_link_is_accepted_after_asking_telegram(run, tg, pos
 
 def test_edit_replaces_the_text_and_records_links_and_tags_again(run, tg, store, posted):
     posted(7, f"old {A} #old")
-    new = f"new {B} #new\nWatch out: careful"
-    tg.script.append(ok(tg_message(7, new, entities=[("url", B), ("hashtag", "#new"), ("bold", "Watch out: careful")])))
+    new = f"new {B} #new\nNote: careful"
+    tg.script.append(ok(tg_message(7, new, entities=[("url", B), ("hashtag", "#new"), ("bold", "Note: careful")])))
     code, out, err = run("edit", f"{LINK}/101/7", text=new)
     assert code == 0 and out == f"{LINK}/101/7\n"
     assert methods(tg) == ["editMessageText"]
     request = tg.requests[0]
     assert request["message_id"] == 7 and request["text"] == new and "parse_mode" not in request
-    assert request["entities"] == [{"type": "bold", "offset": request["text"].index("Watch"), "length": 18}]
+    assert request["entities"] == [{"type": "bold", "offset": request["text"].index("Note"), "length": 13}]
     assert request["link_preview_options"] == {"is_disabled": True}
     assert store.message_links(CHAT_ID, 7) == ["example.com/b"] and store.message_hashtags(CHAT_ID, 7) == ["#new"]
     assert store.message_created_at(CHAT_ID, 7) == 1_000  # still the day it was posted
