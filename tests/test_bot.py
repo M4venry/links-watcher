@@ -49,6 +49,8 @@ from links_watcher.checker import (
     handle,
     list_hashtags,
     message_link,
+    plain_tag,
+    plain_tags,
     recheck,
     scan_repeats,
     sweep_all,
@@ -361,9 +363,9 @@ def test_ignored_topic_is_left_out_of_every_listing(send, ignoring, tg):
 
     scan = asyncio.run(scan_repeats(ignoring, tg.responder(0), CHAT_ID, None, forum=True))
     assert scan == [f"Repeated links: 1\n\na.com (2×)\n{LINK}/3/10\n{LINK}/7/11"]
-    assert listing("counts") == ["Hashtags: 1\n\n#seen (2)"]
-    assert listing("posts") == [f"Hashtags: 1\n\n#seen (2)\n{LINK}/3/10\n{LINK}/7/11"]
-    assert listing("urls") == ["Hashtag links: 1\n\n#seen (1)\nhttps://a.com"]
+    assert listing("counts") == ["Hashtags: 1\n\nseen (2)"]
+    assert listing("posts") == [f"Hashtags: 1\n\nseen (2)\n{LINK}/3/10\n{LINK}/7/11"]
+    assert listing("urls") == ["Hashtag links: 1\n\nseen (1)\nhttps://a.com"]
     assert set(tg.checks) == {10, 11}  # ignored posts aren't even looked at
 
 
@@ -389,6 +391,46 @@ def test_taking_a_topic_off_the_list_brings_its_posts_back(send, ignoring):
     send(10, [("url", "a.com")], thread_id=IGNORED, forum=True)
     ignoring.ignored_topics = frozenset()
     assert send(11, [("url", "a.com")], thread_id=3, forum=True) == [f"{REPEATED_TEXT}\n{LINK}/{IGNORED}/10"]
+
+
+# Several topics on the list at once, as in production: IGNORED_TOPIC_IDS is the one setting that
+# names them. The two ids after 1455 are examples; 24, 9 and 17 are the tier topics.
+SEVERAL_IGNORED = "1455, 2001, 2002"
+TIER_TOPIC_IDS = (24, 9, 17)
+
+
+@pytest.fixture
+def post_link(store, send):
+    """post_link(message_id, topic) posts the same link, with the topics above ignored."""
+    store.ignored_topics = frozenset(parse_ids(SEVERAL_IGNORED))
+
+    def _post(message_id, topic, url="a.com/page"):
+        return send(message_id, [("url", url)], thread_id=topic, forum=True, tier_topics=TIER_TOPIC_IDS)
+
+    return _post
+
+
+@pytest.mark.parametrize("topic", [1455, 2001, 2002])
+def test_link_in_any_ignored_topic_never_warns_and_is_no_earlier_copy(post_link, tg, topic):
+    assert post_link(10, topic) == []  # first seen in the ignored topic
+    assert post_link(11, 24) == []  # so its first post in a tier topic is no repeat
+    assert post_link(12, topic) == []  # nor is it one back in the ignored topic, after a tier topic had it
+    assert tg.checks == []  # nothing was even looked up
+    # The tier topics still see each other: the copy named is the tier one, never the ignored ones.
+    assert post_link(13, 9) == [f"{REPEATED_TEXT}\n{LINK}/24/11"]
+
+
+def test_link_posted_in_one_ignored_topic_then_another_never_warns(post_link):
+    assert post_link(10, 2001) == []
+    assert post_link(11, 2002) == []
+    assert post_link(12, 1455) == []
+
+
+def test_link_posted_twice_in_tier_topics_still_warns_with_topics_ignored(post_link):
+    assert post_link(10, 24) == []
+    assert post_link(11, 24) == [f"{REPEATED_TEXT}\n{LINK}/24/10"]  # the same tier topic
+    assert post_link(12, 17) == [f"{REPEATED_TEXT}\n{LINK}/24/10"]  # another tier topic
+    assert post_link(13, 9, url="a.com/other") == []
 
 
 def test_edit_in_ignored_topic_keeps_the_stored_copy_current(send, ignoring):
@@ -460,7 +502,7 @@ def test_design_references_are_listed_as_their_own_repeats(send, scan):
 def test_design_reference_and_plain_link_are_both_listed_under_a_hashtag(send, tags):
     send(10, [("hashtag", "#ui"), " ", ("url", "example.com")], thread_id=3, forum=True)
     send(11, [("hashtag", "#ui"), " ", ("url", "example.com"), "#"], thread_id=3, forum=True)
-    assert tags(mode="urls") == ["Hashtag links: 1\n\n#ui (2)\nhttps://example.com\nhttps://example.com#"]
+    assert tags(mode="urls") == ["Hashtag links: 1\n\nui (2)\nhttps://example.com\nhttps://example.com#"]
 
 
 def test_edit_adding_the_mark_takes_the_link_out_of_the_plain_ones(send):
@@ -1714,6 +1756,34 @@ def tags(store, tg):
     )
 
 
+@pytest.mark.parametrize("mode", ["counts", "posts", "urls"])
+def test_hashtag_listings_name_the_tags_as_plain_words(send, tags, mode):
+    """Telegram indexes "#word" in the bot's own replies too, which clutters a search for the tag."""
+    send(10, [("hashtag", "#Design"), " ", ("url", "a.com")], thread_id=5, forum=True)
+    send(11, [("hashtag", "#design"), " ", ("hashtag", "#تصميم"), " ", ("url", "b.com")], thread_id=7, forum=True)
+    (reply,) = tags(mode=mode)
+    assert "#" not in reply
+    assert "\ndesign (2)" in reply and "\nتصميم (1)" in reply
+
+
+def test_plain_tags_leaves_the_hash_of_a_link_alone():
+    assert plain_tag("#design") == "design"
+    assert plain_tags("see #design and #تصميم, or ##x") == "see design and تصميم, or x"
+    for kept in ("example.com/page#part", "https://example.com/#/route", "https://example.com/#top", "a # b", "C#"):
+        assert plain_tags(kept) == kept
+
+
+def test_archive_reason_is_quoted_with_its_hashtags_as_plain_words(send, command, archived, bot, store):
+    archived(reason="moved under #design, see example.com/list#new")
+    plain = "moved under design, see example.com/list#new"
+    assert send(20, [("url", "example.com/tool")], thread_id=7, forum=True) == [
+        archived_warning("https://example.com/tool", plain)
+    ]
+    command("on_archived", "/archived", user_id=MEMBER)
+    assert bot.replies == [f"Archived links: 1\n\nhttps://example.com/tool\narchived on {ARCHIVED_ON}: {plain}"]
+    assert store.archived_links(CHAT_ID)["example.com/tool"].reason.count("#design") == 1  # kept as written
+
+
 def test_hashtags_query_reports_progress_for_every_post_it_checks(send, store, tg):
     send(10, [("hashtag", "#a"), " ", ("url", "a.com")])
     send(11, [("hashtag", "#b")])
@@ -1749,8 +1819,8 @@ def test_hashtags_lists_each_tag_with_its_posts(send, tags):
     send(12, ["see ", ("hashtag", "#books"), " ", ("hashtag", "#chat")], forum=True)  # General: left out
     assert tags() == [
         "Hashtags: 2\n\n"
-        f"#art (1)\n{LINK}/7/11\n\n"
-        f"#books (2)\n{LINK}/5/10\n{LINK}/7/11"
+        f"art (1)\n{LINK}/7/11\n\n"
+        f"books (2)\n{LINK}/5/10\n{LINK}/7/11"
     ]
 
 
@@ -1758,7 +1828,7 @@ def test_hashtags_without_links(send, tags):
     send(10, [("hashtag", "#Books")], thread_id=5, forum=True)
     send(11, [("hashtag", "#art"), " ", ("hashtag", "#books")], thread_id=7, forum=True)
     send(12, [("hashtag", "#chat")], forum=True)  # General: left out
-    assert tags(mode="counts") == ["Hashtags: 2\n\n#art (1)\n#books (2)"]
+    assert tags(mode="counts") == ["Hashtags: 2\n\nart (1)\nbooks (2)"]
 
 
 def test_hashtags_without_links_splits_long_output(send, tags):
@@ -1768,20 +1838,20 @@ def test_hashtags_without_links_splits_long_output(send, tags):
     assert len(chunks) > 1
     assert all(len(c) <= MAX_REPLY_LEN for c in chunks)
     assert sum(c.count(" (1)") for c in chunks) == 400
-    assert chunks[1].startswith("#a_rather")  # no stray blank line at the top of a page
+    assert chunks[1].startswith("a_rather")  # no stray blank line at the top of a page
 
 
 def test_hashtags_without_topics_lists_everything(send, tags):
     send(10, [("hashtag", "#a")])
     send(11, [("hashtag", "#a")])
-    assert tags(forum=False) == [f"Hashtags: 1\n\n#a (2)\n{LINK}/10\n{LINK}/11"]
+    assert tags(forum=False) == [f"Hashtags: 1\n\na (2)\n{LINK}/10\n{LINK}/11"]
 
 
 def test_hashtags_skips_and_forgets_deleted_posts(send, tags, tg, store):
     send(10, [("hashtag", "#a")], thread_id=5, forum=True)
     send(11, [("hashtag", "#a"), " ", ("hashtag", "#b")], thread_id=5, forum=True)
     tg.deleted.add(11)
-    assert tags() == [f"Hashtags: 1\n\n#a (1)\n{LINK}/5/10"]
+    assert tags() == [f"Hashtags: 1\n\na (1)\n{LINK}/5/10"]
     assert store.message_hashtags(CHAT_ID, 11) == []
 
 
@@ -1790,7 +1860,7 @@ def test_hashtags_without_links_makes_no_existence_checks(send, tags, tg, store)
     send(11, [("hashtag", "#a")], thread_id=5, forum=True)
     tg.deleted.add(11)
     tg.checks.clear()
-    assert tags(mode="counts") == ["Hashtags: 1\n\n#a (2)"]  # stored counts, as they are
+    assert tags(mode="counts") == ["Hashtags: 1\n\na (2)"]  # stored counts, as they are
     assert tg.checks == []
     assert store.message_hashtags(CHAT_ID, 11) == ["#a"]
 
@@ -1815,27 +1885,27 @@ def test_hashtag_links_lists_the_urls_in_the_posts(send, tags):
          thread_id=7, forum=True)
     assert tags(mode="urls") == [
         "Hashtag links: 2\n\n"
-        "#software (2)\nhttps://code.visualstudio.com\nhttps://github.com/neovim/neovim\n\n"
-        "#tools (2)\nhttps://example.com/tool\nhttps://a.com/x"
+        "software (2)\nhttps://code.visualstudio.com\nhttps://github.com/neovim/neovim\n\n"
+        "tools (2)\nhttps://example.com/tool\nhttps://a.com/x"
     ]
 
 
 def test_hashtag_links_does_not_list_post_links(send, tags):
     send(10, [("hashtag", "#software"), " ", ("url", "a.com")], thread_id=5, forum=True)
-    assert tags(mode="urls") == ["Hashtag links: 1\n\n#software (1)\nhttps://a.com"]
-    assert tags(mode="posts") == [f"Hashtags: 1\n\n#software (1)\n{LINK}/5/10"]
+    assert tags(mode="urls") == ["Hashtag links: 1\n\nsoftware (1)\nhttps://a.com"]
+    assert tags(mode="posts") == [f"Hashtags: 1\n\nsoftware (1)\n{LINK}/5/10"]
 
 
 def test_hashtag_links_dedupes_a_link_repeated_under_one_tag(send, tags):
     send(10, [("hashtag", "#a"), " ", ("url", "a.com/x")], thread_id=5, forum=True)
     send(11, [("hashtag", "#a"), " ", ("url", "www.a.com/x?ref=1")], thread_id=7, forum=True)
-    assert tags(mode="urls") == ["Hashtag links: 1\n\n#a (1)\nhttps://a.com/x"]
+    assert tags(mode="urls") == ["Hashtag links: 1\n\na (1)\nhttps://a.com/x"]
 
 
 def test_hashtag_links_shared_by_several_tags_in_one_post(send, tags):
     send(10, [("hashtag", "#a"), " ", ("hashtag", "#b"), " ", ("url", "a.com")], thread_id=5, forum=True)
     assert tags(mode="urls") == [
-        "Hashtag links: 2\n\n#a (1)\nhttps://a.com\n\n#b (1)\nhttps://a.com"
+        "Hashtag links: 2\n\na (1)\nhttps://a.com\n\nb (1)\nhttps://a.com"
     ]
 
 
@@ -1843,15 +1913,15 @@ def test_hashtag_links_skips_tags_without_urls(send, tags):
     send(10, [("hashtag", "#chat")], thread_id=5, forum=True)
     assert tags(mode="urls") == [NO_HASHTAG_LINKS_TEXT]
     send(11, [("hashtag", "#software"), " ", ("url", "a.com")], thread_id=5, forum=True)
-    assert tags(mode="urls") == ["Hashtag links: 1\n\n#software (1)\nhttps://a.com"]
+    assert tags(mode="urls") == ["Hashtag links: 1\n\nsoftware (1)\nhttps://a.com"]
 
 
 def test_hashtag_links_leaves_out_general(send, tags):
     send(10, [("hashtag", "#software"), " ", ("url", "a.com")], forum=True)  # General
     send(11, [("hashtag", "#tools"), " ", ("url", "b.com")], thread_id=5, forum=True)
-    assert tags(mode="urls") == ["Hashtag links: 1\n\n#tools (1)\nhttps://b.com"]
+    assert tags(mode="urls") == ["Hashtag links: 1\n\ntools (1)\nhttps://b.com"]
     assert tags(forum=False, mode="urls") == [
-        "Hashtag links: 2\n\n#software (1)\nhttps://a.com\n\n#tools (1)\nhttps://b.com"
+        "Hashtag links: 2\n\nsoftware (1)\nhttps://a.com\n\ntools (1)\nhttps://b.com"
     ]
 
 
@@ -1859,7 +1929,7 @@ def test_hashtag_links_skips_and_forgets_deleted_posts(send, tags, tg, store):
     send(10, [("hashtag", "#a"), " ", ("url", "a.com")], thread_id=5, forum=True)
     send(11, [("hashtag", "#a"), " ", ("url", "b.com")], thread_id=5, forum=True)
     tg.deleted.add(11)
-    assert tags(mode="urls") == ["Hashtag links: 1\n\n#a (1)\nhttps://a.com"]
+    assert tags(mode="urls") == ["Hashtag links: 1\n\na (1)\nhttps://a.com"]
     assert store.message_links(CHAT_ID, 11) == []
 
 

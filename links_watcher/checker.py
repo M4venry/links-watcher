@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Collection, Coroutine, Iterable, Literal, Protocol
@@ -51,6 +52,24 @@ MARK_ADVICE = (
     "edit the message and remove it. Otherwise please post the link where design references go."
 )
 MAX_REPLY_LEN = 4000  # Telegram allows 4096 (UTF-16 units); leave headroom
+# A "#" that starts a hashtag in free text: not the one inside a link (example.com/page#part,
+# example.com/#/route), and not a lone "#".
+_HASHTAG_MARK_RE = re.compile(r"(?<![\w/#])#+(?=\w)")
+
+
+def plain_tag(tag: str) -> str:
+    """A stored hashtag as a plain word: '#design' -> 'design'.
+
+    Telegram indexes every "#word" as a hashtag, in the bot's own messages too, so a listing that
+    kept the "#" would turn up whenever somebody searches the group for that tag. Everything the
+    bot says about hashtags therefore names them without it; only the posts themselves keep theirs.
+    """
+    return tag.lstrip("#")
+
+
+def plain_tags(text: str) -> str:
+    """Free text (an archive reason) with its hashtags made plain words; links keep their "#"."""
+    return _HASHTAG_MARK_RE.sub("", text)
 
 
 def says_message_missing(description: str) -> bool:
@@ -156,8 +175,11 @@ def archive_date(timestamp: int) -> str:
 
 
 def short_reason(record: Archived) -> str:
-    """The reason on one line, cut to what a reply can quote; empty if none was given."""
-    reason = " ".join(record.reason.split())
+    """The reason on one line, cut to what a reply can quote; empty if none was given.
+
+    Hashtags in it are shown as plain words (see ``plain_tag``); the database keeps it as written.
+    """
+    reason = plain_tags(" ".join(record.reason.split()))
     return reason[: MAX_REASON_LEN - 1] + "…" if len(reason) > MAX_REASON_LEN else reason
 
 
@@ -364,7 +386,8 @@ async def list_hashtags(
     mode: HashtagMode = "posts",
     on_progress: Callable[[int, int], None] | None = None,
 ) -> list[str]:
-    """Every hashtag in the chat, as reply texts, in one of three ``mode`` s:
+    """Every hashtag in the chat, as reply texts, in one of three ``mode`` s. The tags are shown as
+    plain words, without their "#" (see ``plain_tag``).
 
     * ``"counts"``: each tag and how many posts use it (no Telegram calls, so it answers at once).
     * ``"posts"``: each tag and a link to each post using it (t.me channel links).
@@ -397,8 +420,8 @@ async def list_hashtags(
         return [NO_HASHTAGS_TEXT]
     header = f"{HASHTAGS_HEADER}: {len(groups)}"
     if mode == "counts":
-        return _chunked(header, [f"{tag} ({len(refs)})" for tag, refs in groups], sep="\n")
-    blocks = [_block(f"{tag} ({len(refs)})", chat_id, username, refs) for tag, refs in groups]
+        return _chunked(header, [f"{plain_tag(tag)} ({len(refs)})" for tag, refs in groups], sep="\n")
+    blocks = [_block(f"{plain_tag(tag)} ({len(refs)})", chat_id, username, refs) for tag, refs in groups]
     return _chunked(header, blocks)
 
 
@@ -419,7 +442,7 @@ def _hashtag_url_blocks(
             if message_id in alive:
                 urls.setdefault(key, raw)
         if urls:
-            blocks.append(f"{tag} ({len(urls)})\n" + "\n".join(clickable_url(raw) for raw in urls.values()))
+            blocks.append(f"{plain_tag(tag)} ({len(urls)})\n" + "\n".join(clickable_url(raw) for raw in urls.values()))
     return blocks
 
 

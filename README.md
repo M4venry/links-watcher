@@ -24,12 +24,29 @@ The bot fills in Telegram's `/` command menu on startup, so no BotFather setup i
 | `/repeated_links` | List every link currently posted more than once in the topics, with a link to each copy. |
 | `/general_repeated_links` | Same, but only among the posts of the General topic. |
 | `/scan_everything` | Re-read all chat exports, then check every stored post in the topics still exists and forget deleted ones (General is skipped). Sent again while it runs, it cancels that scan and starts over. |
-| `/hashtags` | List all hashtags used, alphabetically, with post counts. |
+| `/hashtags` | List all hashtags used, alphabetically, with post counts (`design (12)`). |
 | `/hashtag_links` | List each hashtag with the actual web links posted under it. |
 | `/hashtag_channel_links` | Same, with links to the Telegram posts instead. |
 | `/archive [reason]` | **Admins only**, sent as a reply to a post: record the post's links as archived, then delete the post. |
 | `/unarchive <link>` | **Admins only**: make an archived link free to post again. Several links may follow. |
 | `/archived` | List the archived links, with the date and the reason. |
+
+**Hashtags in the bot's own messages are plain words.** Telegram indexes every `#word` as a
+hashtag, in the bot's replies too, so a listing that printed `#design` would turn up whenever
+somebody searches the group for that tag. The three hashtag listings therefore name each tag
+without its `#`:
+
+```
+Hashtags: 3
+
+design (12)
+fonts (4)
+tools (7)
+```
+
+The same goes for a hashtag written in an `/archive` reason when the bot quotes that reason. The
+posts themselves keep their `#tags` (so does what `links-watcher post`, `edit` and `move` send),
+and the `#` inside a link is never touched.
 
 The listing commands (`/repeated_links`, `/general_repeated_links`, `/hashtag_links`,
 `/hashtag_channel_links`) and `/scan_everything` verify each post still exists first (Telegram
@@ -77,6 +94,9 @@ there, their posts never count as an earlier copy or use, and every command leav
 the topic was put on the list. The posts are still kept in the database, only skipped, so
 taking a topic off the list brings them back. A topic's id is the number before the message id
 in a link to any of its messages (`https://t.me/c/<chat>/<topic id>/<message id>`); General is `1`.
+`IGNORED_TOPIC_IDS` is the only place topics are named for this: to leave another topic out of
+duplicate-link finding, add its id to the list (on Fly: `fly secrets set IGNORED_TOPIC_IDS=...`,
+with the whole list).
 
 ## Archiving links (`/archive`)
 
