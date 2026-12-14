@@ -428,7 +428,10 @@ COMMANDS = [
         "Rebuild from the chat exports and check that every post in the topics still exists "
         "(General is skipped); sent again, it starts over",
     ),
-    ("hashtags", "List every hashtag used in the topics, with how many posts use it"),
+    (
+        "hashtags",
+        "List every hashtag used in the topics (as plain words, without the #), with how many posts use it",
+    ),
     ("hashtag_links", "List every hashtag with the web links posted under it"),
     ("hashtag_channel_links", "List every hashtag used in the topics, with a link to each post"),
     ("archive", "Admins: reply to a post to archive its links and delete it; a reason may follow"),
