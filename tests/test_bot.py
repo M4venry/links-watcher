@@ -410,9 +410,10 @@ def post_link(store, send):
     return _post
 
 
-@pytest.mark.parametrize("topic", [1455, 2001, 2002])
-def test_link_in_any_ignored_topic_never_warns_and_is_no_earlier_copy(post_link, tg, topic):
-    assert post_link(10, topic) == []  # first seen in the ignored topic
+# None is General (the Bot API leaves its id out): not on the list, and left out all the same.
+@pytest.mark.parametrize("topic", [None, 1455, 2001, 2002])
+def test_link_in_general_or_any_ignored_topic_never_warns_and_is_no_earlier_copy(post_link, tg, topic):
+    assert post_link(10, topic) == []  # first seen in General or the ignored topic
     assert post_link(11, 24) == []  # so its first post in a tier topic is no repeat
     assert post_link(12, topic) == []  # nor is it one back in the ignored topic, after a tier topic had it
     assert tg.checks == []  # nothing was even looked up
