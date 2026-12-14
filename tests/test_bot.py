@@ -2488,3 +2488,31 @@ def test_sweep_all_checks_general_unless_told_to_skip_it(store, tg):
     tg.checks.clear()
     assert asyncio.run(sweep_all(store, tg.responder(0), CHAT_ID, None, forum=True, skip_general=True)) == (1, 0)
     assert tg.checks == [10]
+
+
+# --- commands sent in an ignored topic -----------------------------------
+# Ignoring a topic hides its posts from the checks and the listings. It does not make the bot deaf
+# there: a command typed in an ignored topic is answered in that topic like anywhere else.
+
+
+def test_commands_sent_in_an_ignored_topic_are_still_answered(command, send, archived, store, bot):
+    send(10, [("url", "a.com"), " ", ("hashtag", "#seen")], thread_id=24, forum=True)
+    send(11, [("url", "a.com"), " ", ("hashtag", "#hidden")], thread_id=IGNORED, forum=True)
+    archived()
+    store.ignored_topics = frozenset({IGNORED})
+
+    def answer(handler, text, **kw):
+        bot.replies.clear()
+        command(handler, text, thread_id=IGNORED, **kw)
+        return bot.replies
+
+    assert answer("on_help", "/help") == [HELP_TEXT]
+    assert answer("on_hashtags", "/hashtags") == ["Hashtags: 1\n\nseen (1)"]  # the topic's own posts stay out
+    assert answer("on_archived", "/archived", user_id=MEMBER) == [
+        f"Archived links: 1\n\nhttps://example.com/tool\narchived on {ARCHIVED_ON}: out of date"
+    ]
+    assert answer("on_archive", "/archive") == [ARCHIVE_USAGE_TEXT]
+    assert answer("on_unarchive", "/unarchive example.com/tool") == ["No longer archived: https://example.com/tool"]
+    # The scanning commands answer with their placeholder, then the result.
+    assert answer("on_repeated_links", "/repeated_links")[0].startswith(SCANNING_TEXT)
+    assert answer("on_hashtag_links", "/hashtag_links")[0].startswith(SCANNING_TEXT)

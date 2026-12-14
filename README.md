@@ -92,7 +92,9 @@ General; everything in it is checked.)
 there, their posts never count as an earlier copy or use, and every command leaves them out
 (so does the duplicate check of `links-watcher post`). This also covers what was stored before
 the topic was put on the list. The posts are still kept in the database, only skipped, so
-taking a topic off the list brings them back. A topic's id is the number before the message id
+taking a topic off the list brings them back. Commands are not affected: one sent in an ignored
+topic is answered there like anywhere else (only `/archive` on a post *of* that topic is turned
+down). A topic's id is the number before the message id
 in a link to any of its messages (`https://t.me/c/<chat>/<topic id>/<message id>`); General is `1`.
 `IGNORED_TOPIC_IDS` is the only place topics are named for this: to leave another topic out of
 duplicate-link finding, add its id to the list (on Fly: `fly secrets set IGNORED_TOPIC_IDS=...`,
