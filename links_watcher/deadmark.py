@@ -75,6 +75,21 @@ def plain(text: str) -> Rendered:
     return Rendered(text, post.bold_entities(text))
 
 
+def _first_address(spans: list[list[tuple[int, int]]]) -> tuple[int, tuple[int, int]] | None:
+    """(line, span) of a post's first address. An address line right under the title is the address,
+    even when the title looks like one ("Example.io"); only a post with none has its title as its address."""
+    if len(spans) > 1 and spans[1]:
+        return 1, spans[1][0]
+    return next(((i, span[0]) for i, span in enumerate(spans) if span), None)
+
+
+def first_address(text: str) -> str | None:
+    """The first address of a post's (unmarked) text, as ``mark_text`` takes it."""
+    lines = text.split("\n")
+    found = _first_address([post.url_spans(line) for line in lines])
+    return None if found is None else lines[found[0]][slice(*found[1])]
+
+
 def mark_text(text: str, day: date) -> Rendered:
     """A post's text with the dead-link mark on it: the title and the first address struck through,
     and the line under the last address. ``text`` is the unmarked text, which is what the database keeps.
@@ -90,7 +105,7 @@ def mark_text(text: str, day: date) -> Rendered:
     title_end = len(found["title"].rstrip()) if found else len(first)
     strikes = [(0, title_start, title_end)]
     spans = [post.url_spans(line) for line in lines]
-    address = next(((i, span[0]) for i, span in enumerate(spans) if span), None)
+    address = _first_address(spans)
     if address is not None:
         i, (start, end) = address
         if not (i == 0 and title_start <= start and end <= title_end):  # unless the title is the address

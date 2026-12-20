@@ -458,7 +458,8 @@ links-watcher alive MESSAGE [MESSAGE ...] [--dry-run]
   ```
 
   A post without a score is struck whole on its first line; a post whose title is its address is
-  struck once, and the line goes under it. Like `Note:` lines, this is formatting by message
+  struck once, and the line goes under it; when the real address stands on the line below such a
+  title (`Example.io` over `https://example.io/`), both are struck. Like `Note:` lines, this is formatting by message
   entity, not Markdown. A message the bot did **not** send (one a person wrote: the database
   holds only its links, no text) cannot be edited, so the bot answers it with a silent reply,
   `Dead link since 27 December 2026.`, in the same topic and remembers the reply's id. The reply
@@ -486,7 +487,8 @@ links-watcher alive MESSAGE [MESSAGE ...] [--dry-run]
     reply>` if it is there, or `--resend` if it is not.
 - **`dead --list`** only reads, and needs no token: one line per marked post, tab-separated,
   the oldest day first: message id, topic id (or `general`), day, first address, and the reply's
-  id if there is one.
+  id if there is one. The address is the one the post shows under its title, not a title that merely
+  looks like one.
 - **`alive`** takes the mark off. A post the bot sent goes back to exactly what it was (the text
   and `Note:` bold it had when posted). For a hand-written message the reply is deleted; if
   Telegram refuses (older than about 48 hours), the reply is edited to `This link works again.`,

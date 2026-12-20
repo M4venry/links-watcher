@@ -42,7 +42,7 @@ from datetime import date
 from . import post
 from .checker import says_message_missing
 from .manage import CALL_PAUSE, EXIT_BY_HAND, Ref, Session, call_api, out, why_refused
-from .deadmark import WORKS_AGAIN_TEXT, Rendered, day_text, dead_line, describe, mark_text, parse_day, plain
+from .deadmark import WORKS_AGAIN_TEXT, Rendered, day_text, dead_line, describe, first_address, mark_text, parse_day, plain
 from .post import EXIT_NOT_RECORDED, EXIT_OK, EXIT_UNKNOWN, PostError, TelegramRefused, say
 from .store import GENERAL_TOPIC_ID, Dead
 
@@ -258,10 +258,12 @@ def list_dead(config: Mapping[str, str]) -> int:
                 waiting += 1
                 continue
             topic = session.topic(Ref(message_id)) or GENERAL_TOPIC_ID
-            links = list(store.message_raw_links(chat_id, message_id).values())
-            if not links and (kept := store.post(chat_id, message_id)):
-                links = post.extract_from_text(kept.text)[0]
-            fields = [str(message_id), "general" if topic == GENERAL_TOPIC_ID else str(topic), mark.since, links[0] if links else "-"]
+            kept = store.post(chat_id, message_id)
+            address = first_address(kept.text) if kept else None  # as the post shows it: the title may look like one
+            if address is None:
+                links = list(store.message_raw_links(chat_id, message_id).values())
+                address = links[0] if links else "-"
+            fields = [str(message_id), "general" if topic == GENERAL_TOPIC_ID else str(topic), mark.since, address]
             if mark.reply_id is not None:
                 fields.append(str(mark.reply_id))
             out(*fields)

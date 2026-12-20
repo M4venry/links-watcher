@@ -103,10 +103,28 @@ def test_an_address_as_title_without_a_score():
     assert shown(marked.text, marked.entities) == [("strikethrough", A), ("bold", "Dead link")]
 
 
-def test_an_address_as_title_followed_by_another_address():
+def test_an_address_as_title_followed_by_a_real_address_strikes_both():
     marked = mark_text(f"{A} — 2/5\n{B}\n\nwords", date(2026, 12, 27))
     assert marked.text == f"{A} — 2/5\n{B}\n{LINE}\n\nwords"
-    assert shown(marked.text, marked.entities) == [("strikethrough", A), ("bold", "Dead link")]  # B stays as it is
+    assert shown(marked.text, marked.entities) == [("strikethrough", A), ("strikethrough", B), ("bold", "Dead link")]
+
+
+@pytest.mark.parametrize(
+    "title, address", [("Example.io", "https://example.io/"), ("Example.com", "https://www.example.com/")]
+)
+def test_a_title_that_looks_like_an_address_over_the_real_one_strikes_both(title, address):
+    marked = mark_text(f"{title} — 5/5\n{address}\n\nwords", date(2026, 12, 27))
+    assert marked.text == f"{title} — 5/5\n{address}\n{LINE}\n\nwords"
+    assert shown(marked.text, marked.entities) == [
+        ("strikethrough", title), ("strikethrough", address), ("bold", "Dead link"),
+    ]
+    assert deadmark.first_address(f"{title} — 5/5\n{address}\n\nwords") == address
+
+
+def test_a_title_that_looks_like_an_address_with_nothing_under_it_is_struck_alone():
+    marked = mark_text("Example.io — 5/5\n\nwords", date(2026, 12, 27))
+    assert shown(marked.text, marked.entities) == [("strikethrough", "Example.io"), ("bold", "Dead link")]
+    assert deadmark.first_address("Example.io — 5/5\n\nwords") == "Example.io"
 
 
 def test_offsets_count_utf16_units():
@@ -432,6 +450,14 @@ def test_the_list_has_one_line_per_marked_post_oldest_first(run, tg, store, post
     assert code == 0 and tg.requests == []
     assert out.splitlines() == [f"6\t102\t2026-12-01\t{B}", f"5\t101\t2026-12-27\t{A}", f"9\tgeneral\t2026-12-27\t{A}\t70"]
     assert [line.split("\t") for line in out.splitlines()][2][-1] == "70" and len(out.splitlines()[0].split("\t")) == 4
+
+
+def test_the_list_prints_the_address_line_not_a_title_that_looks_like_one(run, store, posted):
+    posted(5, "Example.com — 5/5\nhttps://www.example.com/\n\nwords")
+    posted(6, "Example.io — 4/5\n\nwords")  # no address line: the title is the address
+    store.save_dead(CHAT_ID, 5, DAY)
+    store.save_dead(CHAT_ID, 6, DAY)
+    assert run("dead", "--list")[1].splitlines() == [f"5\t101\t{DAY}\thttps://www.example.com/", f"6\t101\t{DAY}\tExample.io"]
 
 
 def test_the_list_of_nothing_is_empty(run):
