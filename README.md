@@ -377,6 +377,9 @@ links-watcher check --all
 links-watcher find --link URL
 links-watcher find --tag TAG
 links-watcher find --tags
+links-watcher dead MESSAGE [MESSAGE ...] --since YYYY-MM-DD [--dry-run]
+links-watcher dead --list
+links-watcher alive MESSAGE [MESSAGE ...] [--dry-run]
 ```
 
 `MESSAGE` is a message id or a link to the message (`https://t.me/c/<chat>/<topic>/<id>`, as
@@ -441,6 +444,55 @@ links-watcher find --tags
   record if this program posted it; for other posts only the links are known.
 - **`unarchive`** does what `/unarchive` does, for any spelling of the link, and prints
   `unarchived`, `not-archived` or `not-a-link` for each.
+- **`dead`** marks posts whose page is gone, `--since` the day it was found so (`YYYY-MM-DD`; a
+  day that does not exist, or one in the future, is refused with nothing changed). A post the bot
+  sent is **edited**: its title (without the score) and its first address are struck through, and
+  a line goes under the last address; further addresses stay as they are:
+
+  ```
+  ~~Title~~ — 4/5
+  ~~https://example.com/page~~
+  **Dead link** since 27 December 2026.
+
+  (description, Note and hashtags exactly as before)
+  ```
+
+  A post without a score is struck whole on its first line; a post whose title is its address is
+  struck once, and the line goes under it. Like `Note:` lines, this is formatting by message
+  entity, not Markdown. A message the bot did **not** send (one a person wrote: the database
+  holds only its links, no text) cannot be edited, so the bot answers it with a silent reply,
+  `Dead link since 27 December 2026.`, in the same topic and remembers the reply's id. The reply
+  holds no link and no hashtag, so it is no duplicate and turns up under no tag.
+  - **The kept text stays the unmarked text.** The mark is a record of its own (table
+    `dead_links`: the message, the day, the reply's id), so `show`, `find`, hashtags, stored
+    links, the duplicate check and the archive work as before, and anything reading the kept text
+    sees no difference. `show` says on stderr that a post is marked, and `find` adds `dead:<day>`
+    as a last field to a marked post's line.
+  - **The mark survives what else the commands do.** `edit` sends the new text with the mark on
+    it; `move` sends the copy with the mark and marks the copy; `delete`, `archive` and `check`
+    (when it finds the post gone) forget the mark, and delete the reply under a hand-written
+    message where Telegram allows it (a reply older than 48 hours stays).
+  - **A post that would pass Telegram's 4096 characters with the added line is refused**, by
+    `dead`, `edit` and `move`, with nothing changed.
+  - Marking again with the **same day** changes nothing and says so; with another day it updates
+    the line. `--dry-run` runs every check and shows the text that would be sent (and how it is
+    formatted) on stderr, changing nothing. Several messages are checked first, then marked one
+    by one, as for `edit --batch`: if one stops, the same command can be run again.
+  - **Running it again is safe.** The post is edited first and recorded after; if Telegram
+    changed it but recording failed, the exit code is 4 and the same command puts it right.
+    For a hand-written message the pending reply is written down before it is sent. If the
+    connection fails while it is being sent, nobody knows whether it went out (exit code 5): the
+    rerun stops and asks you to look under the message, then run it with `--reply-at <the
+    reply>` if it is there, or `--resend` if it is not.
+- **`dead --list`** only reads, and needs no token: one line per marked post, tab-separated,
+  the oldest day first: message id, topic id (or `general`), day, first address, and the reply's
+  id if there is one.
+- **`alive`** takes the mark off. A post the bot sent goes back to exactly what it was (the text
+  and `Note:` bold it had when posted). For a hand-written message the reply is deleted; if
+  Telegram refuses (older than about 48 hours), the reply is edited to `This link works again.`,
+  the mark is forgotten, and the exit code is 8 so that somebody can delete it by hand. stdout
+  says `alive` with `restored`, `reply-deleted`, `reply-gone` or `reply-edited`, or `not-marked`
+  (nothing to do); `refused` (and the mark kept) if the reply could neither be deleted nor edited.
 - **`check`** confirms that posts still exist, with the bot's own method (clearing a reaction,
   invisible to people), and forgets the ones that are gone, so nobody needs `/scan_everything`
   after deleting by hand. stdout says `exists` or `gone` for each. `--all` goes through every
@@ -463,14 +515,14 @@ stderr, prefixed with the command's name. The token never appears in either.
 | 1 | Not done: Telegram refused, a post is not known, or the configuration is wrong. |
 | 2 | Bad command line. |
 | 3, 6, 7 | `edit` or `move` not made: a link that is already posted (3), `#`-marked in a tier topic (6), or archived (7). For `edit` only the links the new text adds count. |
-| 4 | Done at Telegram, but storing it failed. For `edit` and `move`: run the same command again. |
+| 4 | Done at Telegram, but storing it failed. For `edit`, `move`, `dead` and `alive`: run the same command again. |
 | 5 | Unknown: the connection failed mid-request. stdout shows what was done before it. |
-| 8 | Telegram refused to delete at least one post: delete it by hand, then `check` it (after `move`: run the same `move` again). |
+| 8 | Telegram refused to delete at least one post: delete it by hand, then `check` it (after `move`: run the same `move` again). After `alive`: the reply under a hand-written message is too old to delete; it now says the link works again, delete it by hand. |
 
 **Beside the running bot.** The bot and these commands share one SQLite file. It is in WAL
 mode, every change is one short transaction, and a writer waits (up to 30 seconds) for the
 other's transaction instead of failing, so they can run at the same time. The tables of kept
-texts (`posts`) and of moves (`moves`) are added to an existing database the first time a new
+texts (`posts`), of moves (`moves`) and of dead-link marks (`dead_links`) are added to an existing database the first time a new
 version opens it; nothing else in it changes.
 
 ## Old messages (`archive/`)
