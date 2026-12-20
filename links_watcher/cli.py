@@ -14,10 +14,12 @@ USAGE = """usage: links-watcher                  run the bot (long polling)
        links-watcher unarchive ...    make archived links free again, like /unarchive
        links-watcher check ...        confirm posts still exist; forget the deleted ones
        links-watcher find ...         look a link or a hashtag up in the database
+       links-watcher dead ...         mark posts whose page is gone (or list them with --list)
+       links-watcher alive ...        take the dead-link mark off
        (each command explains itself with -h)"""
 
 
-MANAGE = ("edit", "show", "delete", "move", "archive", "unarchive", "check", "find")
+MANAGE = ("edit", "show", "delete", "move", "archive", "unarchive", "check", "find", "dead", "alive")
 
 
 def main(argv: list[str] | None = None) -> None:

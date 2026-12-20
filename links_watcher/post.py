@@ -329,6 +329,15 @@ def _trim_url(url: str) -> str:
     return url
 
 
+def url_spans(line: str) -> list[tuple[int, int]]:
+    """Where the links of one line start and end (``extract_from_text``'s links, as positions)."""
+    spans = []
+    for match in _URL_RE.finditer(line):
+        if url := _trim_url(match.group()):
+            spans.append((match.start(), match.start() + len(url)))
+    return spans
+
+
 def extract_from_text(text: str) -> tuple[list[str], list[str]]:
     """Links and hashtags in plain text, as close to Telegram's own detection as a regex gets."""
     urls: list[str] = []
@@ -384,11 +393,12 @@ def new_hashtags(store: Store, chat_id: int, tags: list[str], other_than: int = 
     return [tag for tag in tags if not store.hashtag_candidates(chat_id, tag, other_than, topics_only=True)]
 
 
-def record(store: Store, chat_id: int, message: Mapping) -> int | None:
+def record(store: Store, chat_id: int, message: Mapping, text: str | None = None) -> int | None:
     """Store a message Telegram returned the way ``checker.handle`` stores an arriving one.
 
     Returns the topic id it was filed under. Like the bot, a message with no links or hashtags
-    isn't stored among the links and hashtags; its text is kept either way.
+    isn't stored among the links and hashtags; its text is kept either way. ``text``: the text to keep
+    when it is not the one Telegram returned (a post marked as a dead link is sent with one line more).
     """
     message_id = int(message["message_id"])
     # message_thread_id is also set for plain reply chains, so only trust it in topics.
@@ -398,7 +408,7 @@ def record(store: Store, chat_id: int, message: Mapping) -> int | None:
     if keys or tags:
         store.save_message(chat_id, message_id, thread_id, keys, tags, posted_at)
     if isinstance(message.get("text"), str):  # the words too: the tables above hold only links and tags
-        store.save_text(chat_id, message_id, thread_id, message["text"], posted_at)
+        store.save_text(chat_id, message_id, thread_id, text if text is not None else message["text"], posted_at)
     return thread_id
 
 
@@ -461,15 +471,29 @@ def call_api(
     raise AssertionError("unreachable")
 
 
-def send_message(token: str, chat_id: int, topic: int, text: str, entities: list[dict] | None = None) -> dict:
+def send_message(
+    token: str,
+    chat_id: int,
+    topic: int,
+    text: str,
+    entities: list[dict] | None = None,
+    *,
+    reply_to: int | None = None,
+    silent: bool = False,
+) -> dict:
     """Plain text (no parse_mode), no link preview, into ``topic``.
 
     ``entities`` add formatting on top (the bold lines). Telegram still finds the links and
     hashtags itself and returns them next to ours, so what gets recorded doesn't change.
+    ``reply_to``: a message to answer; ``silent``: nobody is notified.
     """
     payload: dict = {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
     if entities:
         payload["entities"] = entities
+    if reply_to is not None:
+        payload["reply_parameters"] = {"message_id": reply_to}
+    if silent:
+        payload["disable_notification"] = True
     if topic != GENERAL_TOPIC_ID:  # General has no thread id in the Bot API: leaving it out lands there
         payload["message_thread_id"] = topic
     message = call_api(token, "sendMessage", payload)

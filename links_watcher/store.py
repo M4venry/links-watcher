@@ -89,6 +89,18 @@ CREATE TABLE IF NOT EXISTS moves (
     PRIMARY KEY (chat_id, message_id)
 );
 
+-- Posts marked as dead links by links-watcher dead. The mark is a record of its own: the kept text
+-- above stays the unmarked text. For a post the bot sent, the mark is drawn on the message itself
+-- (reply_id is NULL); for any other message the bot cannot edit, it is a silent reply under it.
+CREATE TABLE IF NOT EXISTS dead_links (
+    chat_id     INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,   -- the marked post
+    since       TEXT    NOT NULL,   -- the day it was found dead, as 2026-12-31
+    reply_id    INTEGER,            -- the bot's reply under a message it did not send
+    sending     INTEGER NOT NULL DEFAULT 0,   -- 1: that reply was being sent when a run stopped
+    PRIMARY KEY (chat_id, message_id)
+);
+
 -- Chat exports already loaded (by content hash), so each is imported once.
 CREATE TABLE IF NOT EXISTS imports (
     sha256       TEXT PRIMARY KEY,
@@ -152,6 +164,15 @@ class Move:
     new_message_id: int | None = None
     outcome: str | None = None
     thread_id: int | None = None  # the topic the original was in
+
+
+@dataclass(frozen=True)
+class Dead:
+    """A post marked as a dead link: since which day, and the reply that says so (if there is one)."""
+
+    since: str  # YYYY-MM-DD
+    reply_id: int | None = None
+    sending: bool = False  # the reply may or may not be out: a run stopped while sending it
 
 
 class Store:
@@ -411,6 +432,7 @@ class Store:
                 "DELETE FROM warnings WHERE chat_id = ? AND source_message_id = ?", (chat_id, message_id)
             )
             self.db.execute("DELETE FROM posts WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+            self.db.execute("DELETE FROM dead_links WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
         return orphans
 
     def _delete_message_rows(self, chat_id: int, message_id: int) -> None:
@@ -460,6 +482,38 @@ class Store:
             (chat_id, text, topic),
         )
         return [MessageRef(*row) for row in rows]
+
+    # --- dead links ------------------------------------------------------
+
+    def dead(self, chat_id: int, message_id: int) -> Dead | None:
+        """The dead-link mark of a message, if it has one."""
+        row = self.db.execute(
+            "SELECT since, reply_id, sending FROM dead_links WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        ).fetchone()
+        return Dead(row[0], row[1], bool(row[2])) if row else None
+
+    def dead_posts(self, chat_id: int) -> list[tuple[int, Dead]]:
+        """Every marked message with its mark, the oldest day first."""
+        rows = self.db.execute(
+            "SELECT message_id, since, reply_id, sending FROM dead_links WHERE chat_id = ? "
+            "ORDER BY since, message_id",
+            (chat_id,),
+        )
+        return [(mid, Dead(since, reply, bool(sending))) for mid, since, reply, sending in rows]
+
+    def save_dead(
+        self, chat_id: int, message_id: int, since: str, reply_id: int | None = None, sending: bool = False
+    ) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO dead_links VALUES (?, ?, ?, ?, ?)",
+                (chat_id, message_id, since, reply_id, int(sending)),
+            )
+
+    def delete_dead(self, chat_id: int, message_id: int) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM dead_links WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
 
     # --- moves -----------------------------------------------------------
 

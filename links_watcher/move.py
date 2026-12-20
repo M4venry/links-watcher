@@ -33,7 +33,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from . import post
+from . import deadmark, post
 from .checker import message_link, normalize_all, says_message_missing
 from .manage import EXIT_BY_HAND, Ref, Session, call_api, out, why_refused
 from .post import EXIT_NOT_RECORDED, EXIT_OK, EXIT_UNKNOWN, Checked, PostError, TelegramRefused, say
@@ -52,6 +52,7 @@ class Plan:
     checked: Checked | None = None
     new_id: int | None = None
     outcome: str | None = None
+    sent: deadmark.Rendered | None = None  # what the copy is sent as, when that is not the kept text (a dead mark)
 
 
 def where(topic: int, config: Mapping[str, str]) -> str:
@@ -127,7 +128,12 @@ def prepare(session: Session, ref: Ref, target: int, args: argparse.Namespace, c
     checked = post.check_text(store, chat_id, target, text, config, args, note, ignoring=message_id)
     if checked.error is not None:
         raise checked.error
-    return Plan(ref, old_link, "send", text, checked)
+    sent = deadmark.outgoing(store, chat_id, message_id, text)  # refused here if the mark makes it too long
+    if sent == deadmark.plain(text):
+        sent = None
+    else:
+        note("marked as a dead link: the copy carries the mark")
+    return Plan(ref, old_link, "send", text, checked, sent=sent)
 
 
 def send_copy(session: Session, plan: Plan, target: int) -> None:
@@ -138,7 +144,10 @@ def send_copy(session: Session, plan: Plan, target: int) -> None:
     store.cancel_move(chat_id, message_id)  # --resend: a person said the earlier copy never arrived
     store.start_move(chat_id, message_id, session.topic(plan.ref), target, int(time.time()))
     try:
-        message = post.send_message(session.token, chat_id, target, checked.text, checked.bold)
+        sent = plan.sent
+        message = post.send_message(
+            session.token, chat_id, target, sent.text if sent else checked.text, sent.entities if sent else checked.bold
+        )
     except PostError as err:
         if err.code != EXIT_UNKNOWN:  # Telegram is known not to have acted: nothing to remember
             store.cancel_move(chat_id, message_id)
@@ -146,7 +155,8 @@ def send_copy(session: Session, plan: Plan, target: int) -> None:
     plan.new_id = int(message["message_id"])
     try:
         store.set_move_copy(chat_id, message_id, plan.new_id)
-        thread_id = post.record(store, chat_id, message)
+        thread_id = post.record(store, chat_id, message, checked.text if plan.sent else None)
+        carry_mark(store, chat_id, message_id, plan.new_id)
     except Exception as err:
         out("copied", plan.old_link, new_link(session, plan.new_id, target), "original-remains")
         raise PostError(
@@ -159,10 +169,18 @@ def send_copy(session: Session, plan: Plan, target: int) -> None:
     post.late_warnings(store, chat_id, message, checked, lambda line: say(f"{plan.old_link}: {line}"))
 
 
+def carry_mark(store, chat_id: int, message_id: int, new_id: int) -> None:
+    """The copy of a post marked as a dead link is marked too (from the same day); the original's mark goes with it."""
+    mark = store.dead(chat_id, message_id)
+    if mark is not None and mark.reply_id is None and not mark.sending and store.dead(chat_id, new_id) is None:
+        store.save_dead(chat_id, new_id, mark.since)
+
+
 def record_copy(session: Session, plan: Plan, target: int) -> None:
     """Make sure the copy is in the database: it is not after --copy-at, or if recording failed earlier."""
     store, chat_id = session.store, session.chat_id
     assert plan.new_id is not None
+    carry_mark(store, chat_id, plan.ref.message_id, plan.new_id)  # after --copy-at, or a recording that failed
     if store.post(chat_id, plan.new_id) is not None or not plan.text:
         return
     thread_id = None if target == GENERAL_TOPIC_ID else target

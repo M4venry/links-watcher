@@ -254,6 +254,9 @@ class Checker:
     async def forget(self, message_id: int) -> None:
         """Take a post out of the live data, and tidy up the warnings that depended on it."""
         keys = self.store.message_links(self.chat_id, message_id)
+        mark = self.store.dead(self.chat_id, message_id)
+        if mark is not None and mark.reply_id:  # the reply under a message the bot could not edit goes with it
+            await self.responder.delete(self.chat_id, mark.reply_id)
         for orphan in self.store.purge_message(self.chat_id, message_id):
             await self.responder.delete(self.chat_id, orphan)
         for source in self.store.link_warning_sources(self.chat_id, keys, message_id):

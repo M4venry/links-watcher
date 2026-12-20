@@ -10,6 +10,8 @@
     links-watcher unarchive LINK [LINK ...]
     links-watcher check MESSAGE [MESSAGE ...] | --all
     links-watcher find --link URL | --tag TAG | --tags
+    links-watcher dead MESSAGE [MESSAGE ...] --since YYYY-MM-DD [--dry-run] | --list    (see ``dead``)
+    links-watcher alive MESSAGE [MESSAGE ...] [--dry-run]
 
 MESSAGE is a message id, or a link to the message (``https://t.me/c/<chat>/<topic>/<id>``). A
 link to another chat is refused.
@@ -31,6 +33,7 @@ Output follows ``post``: stdout holds results only, one line per post, tab-separ
     6  edit or move not made: a "#"-marked link for a tier topic
     7  edit or move not made: a link archived by an admin
     8  Telegram refused to delete at least one post (move: or to turn it into a note): delete it by hand
+       (alive: the reply under a message is too old to delete; it now says the link works again)
 
 Like ``post``, this uses only the standard library for HTTP and never loads python-telegram-bot.
 """
@@ -47,7 +50,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from . import post
+from . import deadmark, post
 from .checker import (
     NO_REASON_TEXT,
     Checker,
@@ -244,17 +247,21 @@ def out(*fields: str) -> None:
 # --- edit ----------------------------------------------------------------
 
 
-def record_edit(session: Session, ref: Ref, topic: int | None, text: str, message: Mapping | None) -> None:
+def record_edit(
+    session: Session, ref: Ref, topic: int | None, text: str, message: Mapping | None, *, keep_text: bool = False
+) -> None:
     """Store an edited message the way the bot stores an edit it is told about.
 
     ``message`` is what Telegram returned, or None when it answered "not modified": the text is
-    then already there, and its links are read from the text itself.
+    then already there, and its links are read from the text itself. ``keep_text``: keep ``text``
+    even though Telegram returned another (a post marked as dead has one line more there).
     """
     store, chat_id = session.store, session.chat_id
     if message is not None:
         urls, hashtags = post.extract_from_message(message)
         topic = message.get("message_thread_id") if message.get("is_topic_message") else None
-        text = message.get("text") or text
+        if not keep_text:
+            text = message.get("text") or text
     else:
         urls, hashtags = post.extract_from_text(text)
     keys, tags = normalize_all(urls, hashtags)
@@ -269,18 +276,21 @@ def record_edit(session: Session, ref: Ref, topic: int | None, text: str, messag
     store.save_text(chat_id, ref.message_id, topic, text, posted_at, int(time.time()))
 
 
-def apply_edit(session: Session, ref: Ref, checked: Checked, note: Callable[[str], None]) -> None:
+def apply_edit(
+    session: Session, ref: Ref, checked: Checked, note: Callable[[str], None], sent: deadmark.Rendered | None = None
+) -> None:
     """Replace a message's text at Telegram, then record it and print its link."""
     store, chat_id = session.store, session.chat_id
     link = session.link(ref)  # worked out first: once the edit is made, it must reach stdout whatever happens
+    # ``sent``: what goes out when it differs from the kept text (a post marked as a dead link).
     payload: dict = {
         "chat_id": chat_id,
         "message_id": ref.message_id,
-        "text": checked.text,
+        "text": sent.text if sent else checked.text,
         "link_preview_options": {"is_disabled": True},
     }
-    if checked.bold:
-        payload["entities"] = checked.bold
+    if entities := sent.entities if sent else checked.bold:
+        payload["entities"] = entities
     try:
         message = call_api(
             session.token, "editMessageText", payload, unknown="the post may or may not have been edited"
@@ -295,7 +305,7 @@ def apply_edit(session: Session, ref: Ref, checked: Checked, note: Callable[[str
     before = store.message_links(chat_id, ref.message_id)
     topic = None if checked.topic == GENERAL_TOPIC_ID else checked.topic
     try:
-        record_edit(session, ref, topic, checked.text, message)
+        record_edit(session, ref, topic, checked.text, message, keep_text=sent is not None)
     except Exception as err:
         out(link)
         raise PostError(
@@ -330,7 +340,7 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 if type(item["message"]) not in (str, int):
                     raise PostError(f'batch item {number}: "message" must be a message id or link')
         store, chat_id = session.store, session.chat_id
-        plans: list[tuple[int, Ref, Checked]] = []
+        plans: list[tuple[int, Ref, Checked, deadmark.Rendered | None]] = []
         failed: list[tuple[int, PostError]] = []
         seen: dict[int, int] = {}
         for number, item in enumerate(items, 1):
@@ -353,6 +363,11 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 checked = post.check_text(store, chat_id, topic, text, config, allow, note, editing=ref.message_id)
                 if checked.error is not None:
                     raise checked.error
+                sent = deadmark.outgoing(store, chat_id, ref.message_id, text)  # refused here if it is too long
+                if sent == deadmark.plain(text):
+                    sent = None
+                else:
+                    note("the post is marked as a dead link: the mark goes on the new text")
             except PostError as err:
                 if single:
                     raise
@@ -360,7 +375,7 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 failed.append((number, err))
                 continue
             seen[ref.message_id] = number
-            plans.append((number, ref, checked))
+            plans.append((number, ref, checked, sent))
         if failed:
             numbers = ", ".join(str(number) for number, _ in failed)
             raise PostError(
@@ -368,11 +383,16 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 failed[0][1].code,
             )
         if args.dry_run:
+            for _number, ref, _checked, sent in plans:
+                if sent is not None:
+                    say(f"dry run: {session.link(ref)} would be sent as:")
+                    for line in deadmark.describe(sent):
+                        say(line)
             say(f"dry run: would edit {len(plans)} message(s); nothing changed, nothing recorded")
             return EXIT_OK
 
         done: list[int] = []
-        for number, ref, checked in plans:
+        for number, ref, checked, sent in plans:
             if done:
                 time.sleep(CALL_PAUSE)
 
@@ -380,7 +400,7 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 say(line if single else f"item {number}: {line}")
 
             try:
-                apply_edit(session, ref, checked, note)
+                apply_edit(session, ref, checked, note, sent)
             except PostError as err:
                 if single:
                     raise
@@ -404,6 +424,9 @@ def cmd_show(args: argparse.Namespace, config: Mapping[str, str]) -> int:
         unknown = 0
         for ref in refs:
             kept = session.store.post(session.chat_id, ref.message_id)
+            mark = session.store.dead(session.chat_id, ref.message_id)
+            if mark is not None and not mark.sending:  # on stderr: stdout stays the kept text, as ever
+                say(f"{session.link(ref)} is marked as a dead link since {deadmark.iso_text(mark.since)} ({mark.since})")
             if kept is None:
                 unknown += 1
                 say(
@@ -583,7 +606,9 @@ def cmd_find(args: argparse.Namespace, config: Mapping[str, str]) -> int:
             topic = "general" if ref.thread_id in (None, GENERAL_TOPIC_ID) else str(ref.thread_id)
             thread = None if ref.thread_id == GENERAL_TOPIC_ID else ref.thread_id
             link = message_link(chat_id, None, MessageRef(ref.message_id, thread))
-            out(link, f"topic={topic}", f"tags={','.join(tags) or '-'}", state)
+            mark = store.dead(chat_id, ref.message_id)
+            # The mark is one more field at the end: the first four stay as they were.
+            out(link, f"topic={topic}", f"tags={','.join(tags) or '-'}", state, *([f"dead:{mark.since}"] if mark and not mark.sending else []))
 
         def live(ref: MessageRef) -> None:
             held = store.archived_links(chat_id, store.message_links(chat_id, ref.message_id))
@@ -639,6 +664,11 @@ def build_parser(command: str) -> argparse.ArgumentParser:
         "move": "Move posts to another topic: send the kept text there as a new message, then delete the original "
         "(or, if Telegram refuses, turn it into a one-line note pointing at the new message). Safe to run again.",
         "find": "Look a link or a hashtag up in the database (read-only).",
+        "dead": "Mark posts whose page is gone: strike the title and the first address through and add a "
+        "'Dead link since ...' line (a message the bot did not send gets a silent reply instead). "
+        "--list shows the marked posts. Safe to run again.",
+        "alive": "Take the dead-link mark off: a post goes back to exactly what it was, a reply is deleted "
+        "(or, if Telegram refuses, edited to say the link works again: exit 8).",
     }
     parser = argparse.ArgumentParser(
         prog=f"links-watcher {command}", description=descriptions[command], epilog=EXIT_CODES
@@ -685,6 +715,23 @@ def build_parser(command: str) -> argparse.ArgumentParser:
         settle.add_argument(
             "--resend", action="store_true", help="after such a run: the copy is not in the topic, send it"
         )
+    elif command == "dead":
+        parser.add_argument("messages", nargs="*", metavar="MESSAGE", help=MESSAGE_HELP)
+        parser.add_argument("--since", metavar="YYYY-MM-DD", help="the day the page was found gone (not in the future)")
+        parser.add_argument("--list", action="store_true", help="list the marked posts (read-only): id, topic, day, first address, reply id")
+        parser.add_argument("--dry-run", action="store_true", help="check and show the text that would be sent; change nothing")
+        settle = parser.add_mutually_exclusive_group()
+        settle.add_argument(
+            "--reply-at",
+            metavar="REPLY",
+            help="after a run that stopped while sending a reply: the reply is under the message, this is it (id or link)",
+        )
+        settle.add_argument(
+            "--resend", action="store_true", help="after such a run: the reply is not there, send it"
+        )
+    elif command == "alive":
+        parser.add_argument("messages", nargs="+", metavar="MESSAGE", help=MESSAGE_HELP)
+        parser.add_argument("--dry-run", action="store_true", help="check and show what would be done; change nothing")
     elif command == "unarchive":
         parser.add_argument("links", nargs="+", metavar="LINK", help="an archived link, in any spelling")
     elif command == "check":
@@ -704,7 +751,21 @@ def cmd_move(args: argparse.Namespace, config: Mapping[str, str]) -> int:
     return run(args, config)
 
 
+def cmd_dead(args: argparse.Namespace, config: Mapping[str, str]) -> int:
+    from .dead import run_dead  # imported here: dead builds on this module
+
+    return run_dead(args, config)
+
+
+def cmd_alive(args: argparse.Namespace, config: Mapping[str, str]) -> int:
+    from .dead import run_alive
+
+    return run_alive(args, config)
+
+
 RUN = {
+    "dead": cmd_dead,
+    "alive": cmd_alive,
     "move": cmd_move,
     "edit": cmd_edit,
     "show": cmd_show,
@@ -727,6 +788,12 @@ def main(command: str, argv: list[str]) -> int:
             parser.error("MESSAGE and --text-file are required (or --batch)")
     if command == "move" and args.tier is None and args.topic is None:
         parser.error("one of --tier or --topic is required")
+    if command == "dead":
+        if args.list:
+            if args.messages or args.since or args.dry_run or args.reply_at or args.resend:
+                parser.error("--list takes nothing else")
+        elif not args.messages or args.since is None:
+            parser.error("name the posts and give --since YYYY-MM-DD (or --list)")
     if command == "check" and bool(args.messages) == args.all:
         parser.error("name the posts to check, or pass --all")
     try:
