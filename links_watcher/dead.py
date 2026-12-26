@@ -39,7 +39,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 
-from . import post
+from . import post, relations
 from .checker import says_message_missing
 from .manage import CALL_PAUSE, EXIT_BY_HAND, Ref, Session, call_api, out, why_refused
 from .deadmark import WORKS_AGAIN_TEXT, Rendered, day_text, dead_line, describe, first_address, mark_text, parse_day, plain
@@ -62,6 +62,7 @@ class Plan:
     mark: Dead | None
     rendered: Rendered | None = None
     reply_id: int | None = None
+    lines: relations.Block | None = None  # the lines of relations ``rendered`` ends in
 
 
 def prepare(session: Session, ref: Ref, day: date, args: argparse.Namespace) -> Plan:
@@ -81,10 +82,11 @@ def prepare(session: Session, ref: Ref, day: date, args: argparse.Namespace) -> 
     if kept is not None:  # a post the bot sent: edited
         if settling:
             raise PostError(f"--reply-at and --resend are for a message the bot replies to; {link} is edited instead")
-        rendered = mark_text(kept.text, day)
+        # With its lines of relations under it: they stay on a marked post.
+        rendered, lines = relations.compose(store, chat_id, message_id, mark_text(kept.text, day))
         if mark is not None and mark.since == iso:
             return Plan(ref, link, "unchanged", day, topic, mark)
-        return Plan(ref, link, "edit", day, topic, mark, rendered)
+        return Plan(ref, link, "edit", day, topic, mark, rendered, lines=lines)
     # A message the bot did not send: a silent reply under it.
     if mark is not None and mark.sending:
         if args.reply_at is not None:
@@ -140,9 +142,12 @@ def apply(session: Session, plan: Plan) -> None:
             say("Telegram says the post already reads like this; recording it")
         try:
             store.save_dead(chat_id, message_id, iso)
+            if plan.lines is not None:
+                relations.remember(store, chat_id, message_id, plan.lines)
         except Exception as err:
             raise record_failed(f"EDITED message {message_id}", err, again) from None
         out(state, link, iso, "edited")
+        renamed(session, message_id)
         return
     reply_id = plan.reply_id
     if plan.action == "edit-reply":
@@ -188,6 +193,14 @@ def apply(session: Session, plan: Plan) -> None:
             f"run the same command again with --reply-at {reply_id}",
         ) from None
     out(state, link, iso, "reply", str(reply_id))
+    renamed(session, message_id)
+
+
+def renamed(session: Session, message_id: int) -> None:
+    """A post's mark changed: the posts that name it in a line of relations show the name anew
+    (struck through while it is marked)."""
+    store, chat_id = session.store, session.chat_id
+    relations.refresh(store, session.token, chat_id, relations.neighbours(store, chat_id, message_id))
 
 
 def run_dead(args: argparse.Namespace, config: Mapping[str, str]) -> int:
@@ -296,7 +309,7 @@ def take_off(session: Session, ref: Ref, args: argparse.Namespace) -> tuple[str,
     if mark.reply_id is None:  # a post the bot sent: back to exactly what it was
         if kept is None:
             raise PostError(f"no text is kept for {link}, so it cannot be put back; nothing changed")
-        shown = plain(kept.text)
+        shown, lines = relations.compose(store, chat_id, message_id, plain(kept.text))  # its lines of relations stay
         if args.dry_run:
             say(f"dry run: would edit {link} back to read:")
             for line in describe(shown):
@@ -318,6 +331,7 @@ def take_off(session: Session, ref: Ref, args: argparse.Namespace) -> tuple[str,
             say("Telegram says the post already reads like this; recording it")
         try:
             store.delete_dead(chat_id, message_id)
+            relations.remember(store, chat_id, message_id, lines)
         except Exception as err:
             raise record_failed(f"EDITED message {message_id}", err, "run the same command again") from None
         return "restored", EXIT_OK
@@ -385,6 +399,7 @@ def run_alive(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 out(state, link)
             elif state != "dry-run":
                 out("alive", link, state)
+                renamed(session, ref.message_id)
             code = code or result
         if args.dry_run:
             say("dry run: nothing sent, nothing changed, nothing recorded")

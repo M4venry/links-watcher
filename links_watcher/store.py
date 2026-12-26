@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
+from urllib.parse import quote
 
 from .normalize import normalize_url
 
@@ -101,6 +103,30 @@ CREATE TABLE IF NOT EXISTS dead_links (
     PRIMARY KEY (chat_id, message_id)
 );
 
+-- Links that point to each other (links-watcher relate). One row holds both directions: the two
+-- ends are link keys, the same normal form the duplicate check uses, the smaller one first. A pair
+-- has at most one kind. Rows are never tied to a message: a link that leaves the posts (deleted,
+-- archived) keeps its rows, which show again when it is posted anew.
+CREATE TABLE IF NOT EXISTS relations (
+    chat_id     INTEGER NOT NULL,
+    key_a       TEXT    NOT NULL,
+    key_b       TEXT    NOT NULL,
+    kind        TEXT    NOT NULL,   -- 'alternative' | 'complement' | 'related'
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, key_a, key_b),
+    CHECK (key_a < key_b)
+);
+CREATE INDEX IF NOT EXISTS relations_by_b ON relations (chat_id, key_b);
+
+-- The lines of relations as they were last written on a post, so that a post is edited only when
+-- its lines differ from what the relations above ask for. No row: the post carries no such line.
+CREATE TABLE IF NOT EXISTS relation_lines (
+    chat_id     INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    lines       TEXT    NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+
 -- Chat exports already loaded (by content hash), so each is imported once.
 CREATE TABLE IF NOT EXISTS imports (
     sha256       TEXT PRIMARY KEY,
@@ -175,13 +201,33 @@ class Dead:
     sending: bool = False  # the reply may or may not be out: a run stopped while sending it
 
 
+@dataclass(frozen=True)
+class Relation:
+    """Two links that point to each other; ``a`` and ``b`` are link keys, ``a`` the smaller."""
+
+    a: str
+    b: str
+    kind: str
+    created_at: int = 0
+
+    def other(self, key: str) -> str:
+        return self.b if key == self.a else self.a
+
+
 class Store:
     """``ignored_topics``: topics the bot must not see. Their rows stay in the database (so taking
     a topic off the list brings its posts back) but every lookup of the chat's history skips them.
     Only the per-message accessors (``message_*``, ``has_message``, warnings) still reach them.
     """
 
-    def __init__(self, path: str, ignored_topics: Iterable[int] = ()):
+    def __init__(self, path: str, ignored_topics: Iterable[int] = (), *, read_only: bool = False):
+        self.ignored_topics = frozenset(int(topic) for topic in ignored_topics)
+        if read_only:
+            # For a check that must not change a thing: SQLite itself refuses every write on this
+            # connection, and no table is added, so a database of an older version stays one.
+            self.db = sqlite3.connect(f"file:{quote(os.path.abspath(path))}?mode=ro", uri=True, timeout=BUSY_TIMEOUT)
+            self.db.execute("PRAGMA query_only = ON")
+            return
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         # The bot and the command line write to the same file: wait out the other writer's
@@ -189,7 +235,11 @@ class Store:
         self.db = sqlite3.connect(path, timeout=BUSY_TIMEOUT)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
-        self.ignored_topics = frozenset(int(topic) for topic in ignored_topics)
+
+    def has_table(self, name: str) -> bool:
+        """Does the database hold this table? (One opened read-only may be of an older version.)"""
+        row = self.db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
+        return row is not None
 
     def close(self) -> None:
         self.db.close()
@@ -433,6 +483,9 @@ class Store:
             )
             self.db.execute("DELETE FROM posts WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
             self.db.execute("DELETE FROM dead_links WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+            self.db.execute(
+                "DELETE FROM relation_lines WHERE chat_id = ? AND message_id = ?", (chat_id, message_id)
+            )
         return orphans
 
     def _delete_message_rows(self, chat_id: int, message_id: int) -> None:
@@ -514,6 +567,96 @@ class Store:
     def delete_dead(self, chat_id: int, message_id: int) -> None:
         with self.db:
             self.db.execute("DELETE FROM dead_links WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+
+    # --- relations between links -----------------------------------------
+
+    def relations(self, chat_id: int) -> list[Relation]:
+        """Every relation of the chat, in a fixed order."""
+        rows = self.db.execute(
+            "SELECT key_a, key_b, kind, created_at FROM relations WHERE chat_id = ? ORDER BY key_a, key_b",
+            (chat_id,),
+        )
+        return [Relation(*row) for row in rows]
+
+    def set_relations(self, chat_id: int, pairs: Iterable[tuple[str, str, str]], when: int) -> None:
+        """Set the kind of each pair (key, key, kind), all of them in one transaction or none."""
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO relations VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (chat_id, key_a, key_b) DO UPDATE SET kind = excluded.kind",
+                [(chat_id, min(a, b), max(a, b), kind, when) for a, b, kind in pairs],
+            )
+
+    def delete_relation(self, chat_id: int, a: str, b: str) -> bool:
+        with self.db:
+            return bool(
+                self.db.execute(
+                    "DELETE FROM relations WHERE chat_id = ? AND key_a = ? AND key_b = ?",
+                    (chat_id, min(a, b), max(a, b)),
+                ).rowcount
+            )
+
+    def rekey_relations(self, chat_id: int, old: str, new: str) -> tuple[int, int]:
+        """A link's address was replaced: its relations follow it. Returns (moved, left behind).
+
+        A relation is left under the old key when the new one already has a relation with the same
+        other end, or when the other end is the new key itself.
+        """
+        moved = left = 0
+        with self.db:
+            rows = self.db.execute(
+                "SELECT key_a, key_b, kind, created_at FROM relations WHERE chat_id = ? AND (key_a = ? OR key_b = ?)",
+                (chat_id, old, old),
+            ).fetchall()
+            for a, b, kind, created_at in rows:
+                other = b if a == old else a
+                done = other != new and self.db.execute(
+                    "INSERT OR IGNORE INTO relations VALUES (?, ?, ?, ?, ?)",
+                    (chat_id, min(new, other), max(new, other), kind, created_at),
+                ).rowcount
+                if done:
+                    self.db.execute(
+                        "DELETE FROM relations WHERE chat_id = ? AND key_a = ? AND key_b = ?", (chat_id, a, b)
+                    )
+                moved += bool(done)
+                left += not done
+        return moved, left
+
+    def relation_lines(self, chat_id: int, message_id: int) -> str | None:
+        """The lines of relations last written on a post (None: it carries none)."""
+        row = self.db.execute(
+            "SELECT lines FROM relation_lines WHERE chat_id = ? AND message_id = ?", (chat_id, message_id)
+        ).fetchone()
+        return row[0] if row else None
+
+    def relation_line_posts(self, chat_id: int) -> list[int]:
+        """Every post that carries lines of relations, as far as the database knows."""
+        rows = self.db.execute(
+            "SELECT message_id FROM relation_lines WHERE chat_id = ? ORDER BY message_id", (chat_id,)
+        )
+        return [row[0] for row in rows]
+
+    def save_relation_lines(self, chat_id: int, message_id: int, lines: str | None) -> None:
+        with self.db:
+            if lines:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO relation_lines VALUES (?, ?, ?)", (chat_id, message_id, lines)
+                )
+            else:
+                self.db.execute(
+                    "DELETE FROM relation_lines WHERE chat_id = ? AND message_id = ?", (chat_id, message_id)
+                )
+
+    def messages_with_links(self, chat_id: int, keys: Iterable[str]) -> dict[str, list[MessageRef]]:
+        """For each of ``keys``: the posts in the topics holding it, oldest first (none: left out).
+
+        The same posts the duplicate check counts: not General's, not an ignored topic's.
+        """
+        found: dict[str, list[MessageRef]] = {}
+        for key in dict.fromkeys(keys):
+            if refs := self.link_candidates(chat_id, key, sys.maxsize, topics_only=True):
+                found[key] = refs
+        return found
 
     # --- moves -----------------------------------------------------------
 

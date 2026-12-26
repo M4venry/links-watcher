@@ -21,6 +21,7 @@ import os
 import sys
 from pathlib import Path
 
+from . import relmark
 from .checker import normalize_all
 from .normalize import DESIGN_MARK, is_design_reference, with_design_mark
 from .store import Store
@@ -40,7 +41,18 @@ def chat_id_from_export(data: dict) -> int:
 def _entities(msg: dict) -> tuple[list[str], list[str]]:
     urls, tags = [], []
     entities = msg.get("text_entities") or []
-    for ent, following in zip(entities, [*entities[1:], {}]):
+    # The lines of relations under one of the bot's posts are not the post's links: find them the
+    # way a live message is read (an export gives pieces of text, not offsets).
+    text, placed, starts = "", [], []
+    for ent in entities:
+        piece = str(ent.get("text", ""))
+        starts.append(relmark.utf16_len(text))
+        placed.append({"type": ent.get("type"), "offset": starts[-1], "url": ent.get("href")})
+        text += piece
+    own = relmark.own_spans(text, placed)
+    for ent, following, at in zip(entities, [*entities[1:], {}], starts):
+        if any(start <= at < end for start, end in own):
+            continue
         kind = ent.get("type")
         if kind == "link":
             # Telegram leaves a lone "#" out of the link: it then opens the next piece of text.

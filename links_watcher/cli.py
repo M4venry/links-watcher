@@ -16,10 +16,18 @@ USAGE = """usage: links-watcher                  run the bot (long polling)
        links-watcher find ...         look a link or a hashtag up in the database
        links-watcher dead ...         mark posts whose page is gone (or list them with --list)
        links-watcher alive ...        take the dead-link mark off
+       links-watcher relate ...       make two links point to each other (alternative, complement, related)
+       links-watcher unrelate ...     take the relation between two links away
+       links-watcher relations ...    list the relations
+       links-watcher relations-write ...  write the lines of relations of posts anew from the database
+       links-watcher relations-check ...  read-only: show that such lines leave every kept post readable
        (each command explains itself with -h)"""
 
 
-MANAGE = ("edit", "show", "delete", "move", "archive", "unarchive", "check", "find", "dead", "alive")
+MANAGE = (
+    "edit", "show", "delete", "move", "archive", "unarchive", "check", "find", "dead", "alive",
+    "relate", "unrelate", "relations", "relations-write", "relations-check",
+)
 
 
 def main(argv: list[str] | None = None) -> None:

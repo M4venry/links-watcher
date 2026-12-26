@@ -75,6 +75,13 @@ def plain(text: str) -> Rendered:
     return Rendered(text, post.bold_entities(text))
 
 
+def title_of(text: str) -> str:
+    """A post's title: its first line, without the score ("Title — 4/5" -> "Title")."""
+    first = text.split("\n")[0].rstrip()
+    found = _SCORE_RE.match(first)
+    return (found["title"] if found else first).strip()
+
+
 def _first_address(spans: list[list[tuple[int, int]]]) -> tuple[int, tuple[int, int]] | None:
     """(line, span) of a post's first address. An address line right under the title is the address,
     even when the title looks like one ("Example.io"); only a post with none has its title as its address."""

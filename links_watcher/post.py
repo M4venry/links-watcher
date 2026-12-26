@@ -70,6 +70,7 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from . import relmark
 from .checker import NO_REASON_TEXT, archive_date, marked_links, message_link, normalize_all
 from .normalize import is_design_reference, with_design_mark
 from .store import GENERAL_TOPIC_ID, MessageRef, Store
@@ -353,11 +354,16 @@ def extract_from_text(text: str) -> tuple[list[str], list[str]]:
 
 
 def extract_from_message(message: Mapping) -> tuple[list[str], list[str]]:
-    """Links and hashtags of a Bot API message, from its entities (same rules as ``bot.extract``)."""
-    data = (message.get("text") or "").encode("utf-16-le")  # entity offsets are UTF-16 code units
+    """Links and hashtags of a Bot API message, from its entities (same rules as ``bot.extract``).
+
+    The lines of relations the bot wrote under a post are not the post's: the links to other posts
+    in them, and anything Telegram may take for a link or a hashtag in a name, are left out.
+    """
+    text = message.get("text") or ""
+    data = text.encode("utf-16-le")  # entity offsets are UTF-16 code units
     urls: list[str] = []
     hashtags: list[str] = []
-    for entity in sorted(message.get("entities") or [], key=lambda e: e["offset"]):
+    for entity in sorted(relmark.foreign(text, message.get("entities") or []), key=lambda e: e["offset"]):
         end = (entity["offset"] + entity["length"]) * 2
         chunk = data[entity["offset"] * 2 : end].decode("utf-16-le")
         if entity["type"] == "url":
@@ -693,6 +699,10 @@ def deliver(
     late_warnings(store, chat_id, message, checked, note)
     note(f"sent to {where} and recorded as message {message_id}")
     print(message_link(chat_id, None, MessageRef(message_id, thread_id)), flush=True)
+    # A link that had relations before it left the posts shows them again, here and on the other ends.
+    from . import relations  # imported late: relations builds on this module
+
+    relations.refresh_around(store, token, chat_id, message_id, note)
 
 
 def build_parser() -> argparse.ArgumentParser:

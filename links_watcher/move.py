@@ -33,7 +33,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from . import deadmark, post
+from . import deadmark, post, relations
 from .checker import message_link, normalize_all, says_message_missing
 from .manage import EXIT_BY_HAND, Ref, Session, call_api, out, why_refused
 from .post import EXIT_NOT_RECORDED, EXIT_OK, EXIT_UNKNOWN, Checked, PostError, TelegramRefused, say
@@ -52,7 +52,9 @@ class Plan:
     checked: Checked | None = None
     new_id: int | None = None
     outcome: str | None = None
-    sent: deadmark.Rendered | None = None  # what the copy is sent as, when that is not the kept text (a dead mark)
+    # What the copy is sent as, when that is not the kept text (a dead mark, lines of relations).
+    sent: deadmark.Rendered | None = None
+    lines: relations.Block | None = None  # the lines of relations the copy is sent with
 
 
 def where(topic: int, config: Mapping[str, str]) -> str:
@@ -128,12 +130,15 @@ def prepare(session: Session, ref: Ref, target: int, args: argparse.Namespace, c
     checked = post.check_text(store, chat_id, target, text, config, args, note, ignoring=message_id)
     if checked.error is not None:
         raise checked.error
-    sent = deadmark.outgoing(store, chat_id, message_id, text)  # refused here if the mark makes it too long
+    # Refused here if the dead-link mark makes it too long; the lines of relations never do.
+    sent, lines = relations.outgoing(store, chat_id, message_id, text)
+    if deadmark.outgoing(store, chat_id, message_id, text) != deadmark.plain(text):
+        note("marked as a dead link: the copy carries the mark")
+    if lines.text:
+        note("it has relations: the copy carries their lines, and the other ends are pointed at the copy")
     if sent == deadmark.plain(text):
         sent = None
-    else:
-        note("marked as a dead link: the copy carries the mark")
-    return Plan(ref, old_link, "send", text, checked, sent=sent)
+    return Plan(ref, old_link, "send", text, checked, sent=sent, lines=lines)
 
 
 def send_copy(session: Session, plan: Plan, target: int) -> None:
@@ -157,6 +162,8 @@ def send_copy(session: Session, plan: Plan, target: int) -> None:
         store.set_move_copy(chat_id, message_id, plan.new_id)
         thread_id = post.record(store, chat_id, message, checked.text if plan.sent else None)
         carry_mark(store, chat_id, message_id, plan.new_id)
+        if plan.lines is not None:
+            relations.remember(store, chat_id, plan.new_id, plan.lines)
     except Exception as err:
         out("copied", plan.old_link, new_link(session, plan.new_id, target), "original-remains")
         raise PostError(
@@ -288,6 +295,9 @@ def run(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 # Out of the live data, the way the bot forgets a post it finds deleted.
                 if store.has_message(chat_id, message_id) or store.post(chat_id, message_id):
                     asyncio.run(checker.forget(message_id))
+                # The copy has another number: the posts that name this one are pointed at it. (A
+                # copy a person pointed at with --copy-at gets its own lines here as well.)
+                relations.refresh_around(store, session.token, chat_id, plan.new_id)
             except PostError:
                 if rest:
                     say(f"{rest} more post(s) were not attempted; the same command can be run again")

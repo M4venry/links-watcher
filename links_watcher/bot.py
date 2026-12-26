@@ -30,6 +30,7 @@ from .checker import (
     sweep_all,
     unarchive_links,
 )
+from . import relmark
 from .import_export import import_archive_dir
 from .normalize import clickable_url, normalize_url, with_design_mark
 from .post import PostError, parse_tier_topics
@@ -48,7 +49,13 @@ def extract(message: Message) -> tuple[list[str], list[str]]:
     hashtags: list[str] = []
     for body, entities in ((message.text, message.entities), (message.caption, message.caption_entities)):
         data = (body or "").encode("utf-16-le")  # entity offsets are UTF-16 code units
+        # The lines of relations under one of the bot's posts are not links somebody posted: a
+        # copy of such a post (the bot never receives its own) is read without them.
+        seen = [{"type": getattr(e.type, "value", e.type), "offset": e.offset, "length": e.length, "url": e.url} for e in entities or ()]
+        own = relmark.own_spans(body or "", seen)
         for entity in sorted(entities or (), key=lambda e: e.offset):
+            if any(start <= entity.offset < end for start, end in own):
+                continue
             end = (entity.offset + entity.length) * 2
             text = data[entity.offset * 2 : end].decode("utf-16-le")
             if entity.type == MessageEntity.URL:
@@ -137,6 +144,26 @@ class TelegramResponder:
             return True
         except TelegramError as err:  # e.g. older than 48h, or already gone
             log.info("Could not delete message %s (%s)", message_id, err)
+            return False
+
+    async def rewrite(self, chat_id: int, message_id: int, text: str, entities: list[dict]) -> bool:
+        """Replace the text of one of the bot's own posts, formatting included (lines of relations)."""
+        try:
+            await self.bot.edit_message_text(
+                text,
+                chat_id,
+                message_id,
+                entities=[MessageEntity(**entity) for entity in entities],
+                link_preview_options=NO_PREVIEW,
+            )
+            return True
+        except BadRequest as err:
+            if "not modified" in err.message.lower():
+                return True
+            log.warning("Could not rewrite post %s (%s)", message_id, err)
+            return False
+        except TelegramError as err:
+            log.warning("Could not rewrite post %s (%s)", message_id, err)
             return False
 
 

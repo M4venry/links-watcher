@@ -12,6 +12,11 @@
     links-watcher find --link URL | --tag TAG | --tags
     links-watcher dead MESSAGE [MESSAGE ...] --since YYYY-MM-DD [--dry-run] | --list    (see ``dead``)
     links-watcher alive MESSAGE [MESSAGE ...] [--dry-run]
+    links-watcher relate LINK LINK --kind KIND [--change] [--dry-run] | --batch PATH    (see ``relate``)
+    links-watcher unrelate LINK LINK [--dry-run]
+    links-watcher relations [LINK ...]
+    links-watcher relations-write MESSAGE [MESSAGE ...] | --all [--force] [--dry-run]
+    links-watcher relations-check [--db PATH] [--chat ID]                              (see ``relcheck``)
 
 MESSAGE is a message id, or a link to the message (``https://t.me/c/<chat>/<topic>/<id>``). A
 link to another chat is refused.
@@ -34,6 +39,7 @@ Output follows ``post``: stdout holds results only, one line per post, tab-separ
     7  edit or move not made: a link archived by an admin
     8  Telegram refused to delete at least one post (move: or to turn it into a note): delete it by hand
        (alive: the reply under a message is too old to delete; it now says the link works again)
+    9  relations recorded, but Telegram refused to write a post's lines: links-watcher relations-write
 
 Like ``post``, this uses only the standard library for HTTP and never loads python-telegram-bot.
 """
@@ -50,7 +56,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from . import deadmark, post
+from . import deadmark, post, relations
 from .checker import (
     NO_REASON_TEXT,
     Checker,
@@ -277,12 +283,18 @@ def record_edit(
 
 
 def apply_edit(
-    session: Session, ref: Ref, checked: Checked, note: Callable[[str], None], sent: deadmark.Rendered | None = None
+    session: Session,
+    ref: Ref,
+    checked: Checked,
+    note: Callable[[str], None],
+    sent: deadmark.Rendered | None = None,
+    lines: relations.Block | None = None,
 ) -> None:
     """Replace a message's text at Telegram, then record it and print its link."""
     store, chat_id = session.store, session.chat_id
     link = session.link(ref)  # worked out first: once the edit is made, it must reach stdout whatever happens
-    # ``sent``: what goes out when it differs from the kept text (a post marked as a dead link).
+    around = relations.neighbours(store, chat_id, ref.message_id)  # the posts whose lines name this one
+    # ``sent``: what goes out when it differs from the kept text (a dead-link mark, lines of relations).
     payload: dict = {
         "chat_id": chat_id,
         "message_id": ref.message_id,
@@ -326,6 +338,40 @@ def apply_edit(
         post.late_warnings(store, chat_id, message, checked, note)
     note(f"edited and recorded message {ref.message_id}")
     out(session.link(ref))
+    # Relations are kept by address: a replaced address takes them along, and the other ends are
+    # written anew (this post's name there is its title, which the edit may have changed).
+    try:
+        after = store.message_links(chat_id, ref.message_id)
+        carry_relations(store, chat_id, [key for key in before if key not in after], [key for key in after if key not in before], note)
+        if lines is not None:
+            relations.remember(store, chat_id, ref.message_id, lines)
+    except sqlite3.Error as err:
+        note(f"warning: edited and recorded, but its relations were not looked at ({err})")
+    relations.refresh_around(store, session.token, chat_id, ref.message_id, note, before=around)
+
+
+def carry_relations(store, chat_id: int, dropped: list[str], added: list[str], note: Callable[[str], None]) -> None:
+    """An edit took links away: the relations of a replaced address go to the new one.
+
+    Only when the edit is plainly a replacement (one link gone, one new). Otherwise a relation of
+    a link the post no longer holds stays on record, unseen, until that link is posted again.
+    """
+    graph = relations.Graph.load(store, chat_id)
+    related = [key for key in dropped if graph.others(key)]
+    if not related:
+        return
+    if len(dropped) == 1 and len(added) == 1 and not relations.holders(store, chat_id, dropped[0]):
+        moved, left = store.rekey_relations(chat_id, dropped[0], added[0])
+        note(f"the address was replaced: {moved} relation(s) of {dropped[0]} now belong to {added[0]}")
+        if left:
+            note(f"warning: {left} relation(s) stay with {dropped[0]}: {added[0]} already has one with the same link")
+        return
+    for key in related:
+        if not relations.holders(store, chat_id, key):
+            note(
+                f"warning: {key} has {len(graph.others(key))} relation(s) and is in no post now; they are kept "
+                "and show again when the link is posted (to move them: links-watcher relate ... and unrelate)"
+            )
 
 
 def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
@@ -340,9 +386,10 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 if type(item["message"]) not in (str, int):
                     raise PostError(f'batch item {number}: "message" must be a message id or link')
         store, chat_id = session.store, session.chat_id
-        plans: list[tuple[int, Ref, Checked, deadmark.Rendered | None]] = []
+        plans: list[tuple[int, Ref, Checked, deadmark.Rendered | None, relations.Block]] = []
         failed: list[tuple[int, PostError]] = []
         seen: dict[int, int] = {}
+        graph = relations.Graph.load(store, chat_id)
         for number, item in enumerate(items, 1):
 
             def note(line: str, number: int = number) -> None:
@@ -363,11 +410,16 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 checked = post.check_text(store, chat_id, topic, text, config, allow, note, editing=ref.message_id)
                 if checked.error is not None:
                     raise checked.error
-                sent = deadmark.outgoing(store, chat_id, ref.message_id, text)  # refused here if it is too long
+                # Refused here if the dead-link mark makes it too long; the lines of relations never do.
+                sent, lines = relations.outgoing(store, chat_id, ref.message_id, text, graph)
+                if deadmark.outgoing(store, chat_id, ref.message_id, text) != deadmark.plain(text):
+                    note("the post is marked as a dead link: the mark goes on the new text")
+                if lines.text:
+                    note(f"the post has relations: its {lines.text.count(chr(10)) + 1} line(s) go under the new text")
+                if lines.cut:
+                    note(f"warning: {lines.cut} related name(s) are left out: the text is too near Telegram's limit")
                 if sent == deadmark.plain(text):
                     sent = None
-                else:
-                    note("the post is marked as a dead link: the mark goes on the new text")
             except PostError as err:
                 if single:
                     raise
@@ -375,7 +427,7 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 failed.append((number, err))
                 continue
             seen[ref.message_id] = number
-            plans.append((number, ref, checked, sent))
+            plans.append((number, ref, checked, sent, lines))
         if failed:
             numbers = ", ".join(str(number) for number, _ in failed)
             raise PostError(
@@ -383,7 +435,7 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 failed[0][1].code,
             )
         if args.dry_run:
-            for _number, ref, _checked, sent in plans:
+            for _number, ref, _checked, sent, _lines in plans:
                 if sent is not None:
                     say(f"dry run: {session.link(ref)} would be sent as:")
                     for line in deadmark.describe(sent):
@@ -392,7 +444,7 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
             return EXIT_OK
 
         done: list[int] = []
-        for number, ref, checked, sent in plans:
+        for number, ref, checked, sent, lines in plans:
             if done:
                 time.sleep(CALL_PAUSE)
 
@@ -400,7 +452,7 @@ def cmd_edit(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 say(line if single else f"item {number}: {line}")
 
             try:
-                apply_edit(session, ref, checked, note, sent)
+                apply_edit(session, ref, checked, note, sent, lines)
             except PostError as err:
                 if single:
                     raise
@@ -427,6 +479,8 @@ def cmd_show(args: argparse.Namespace, config: Mapping[str, str]) -> int:
             mark = session.store.dead(session.chat_id, ref.message_id)
             if mark is not None and not mark.sending:  # on stderr: stdout stays the kept text, as ever
                 say(f"{session.link(ref)} is marked as a dead link since {deadmark.iso_text(mark.since)} ({mark.since})")
+            if session.store.relation_lines(session.chat_id, ref.message_id):
+                say(f"{session.link(ref)} carries lines of relations under this text (links-watcher relations {ref.message_id})")
             if kept is None:
                 unknown += 1
                 say(
@@ -463,6 +517,7 @@ def cmd_delete(args: argparse.Namespace, config: Mapping[str, str]) -> int:
             if position:
                 time.sleep(CALL_PAUSE)
             link = session.link(ref)  # before forgetting: the topic comes from the database
+            around = relations.neighbours(session.store, session.chat_id, ref.message_id)
             try:
                 call_api(
                     session.token,
@@ -482,6 +537,8 @@ def cmd_delete(args: argparse.Namespace, config: Mapping[str, str]) -> int:
             out(state, link)
             if state != "refused":  # forgotten the way the bot forgets a post it finds deleted
                 asyncio.run(checker.forget(ref.message_id))
+                # Its relations stay on record; the other ends stop showing it.
+                relations.refresh(session.store, session.token, session.chat_id, around)
         by_hand_summary(by_hand)
         return EXIT_BY_HAND if by_hand else EXIT_OK
     finally:
@@ -526,9 +583,12 @@ def cmd_archive(args: argparse.Namespace, config: Mapping[str, str]) -> int:
                 urls=list(links.values()),
                 forum=forum,
             )
+            around = relations.neighbours(store, chat_id, ref.message_id)
             result = asyncio.run(
                 archive_post(store, session.responder, incoming, kept.text if kept else "", reason, int(time.time()))
             )
+            if result is not None:  # its relations stay on record; the other ends stop showing it
+                relations.refresh(store, session.token, chat_id, around)
             if result is None:  # its stored links no longer make a key
                 errors += 1
                 say(f"error: {link} holds no usable link, so there is nothing to archive")
@@ -574,13 +634,17 @@ def cmd_check(args: argparse.Namespace, config: Mapping[str, str]) -> int:
         else:
             refs = session.refs(args.messages)
         checker = session.checker()
+        graph = relations.Graph.load(store, chat_id)
         gone = 0
         for position, ref in enumerate(refs):
             if position:
                 time.sleep(CHECK_PAUSE)
             link = session.link(ref)  # before forgetting: the topic comes from the database
+            around = relations.neighbours(store, chat_id, ref.message_id, graph)
             alive = asyncio.run(checker.alive(ref.message_id))  # a missing post is forgotten in there
             gone += not alive
+            if not alive:
+                relations.refresh(store, session.token, chat_id, around, graph=graph)
             out("exists" if alive else "gone", link)
             if (position + 1) % 20 == 0:
                 say(f"{position + 1}/{len(refs)} posts checked")
@@ -648,7 +712,12 @@ def cmd_find(args: argparse.Namespace, config: Mapping[str, str]) -> int:
 EXIT_CODES = (
     "Exit codes: 0 done, 1 not done, 2 bad usage, 3/6/7 refused by the duplicate, design-reference or "
     "archived-link check, 4 done at Telegram but not recorded, 5 unknown (connection failed), "
-    "8 Telegram refused to delete a post: delete it by hand."
+    "8 Telegram refused to delete a post: delete it by hand, "
+    "9 relations recorded but a post's lines not written: relations-write."
+)
+LINK_HELP = (
+    "a link in any spelling (compared as the duplicate check compares links), or a post: "
+    "its message id or its https://t.me/c/... link"
 )
 MESSAGE_HELP = "a message id, or a link to the message (https://t.me/c/<chat>/<topic>/<id>)"
 
@@ -669,6 +738,17 @@ def build_parser(command: str) -> argparse.ArgumentParser:
         "--list shows the marked posts. Safe to run again.",
         "alive": "Take the dead-link mark off: a post goes back to exactly what it was, a reply is deleted "
         "(or, if Telegram refuses, edited to say the link works again: exit 8).",
+        "relate": "Make two links of the dictionary point to each other: as alternative (they compete, you "
+        "would pick one), complement (they work well together) or related (close by, neither of the two). "
+        "It holds in both directions, and both posts get a line naming the other. --batch: many pairs "
+        "from a file, all checked before anything is written. Safe to run again.",
+        "unrelate": "Take the relation between two links away, and its line off both posts.",
+        "relations": "List the relations (read-only): kind, the two links, the post of each, shown or hidden.",
+        "relations-write": "Write the lines of relations of posts anew from the database, for an edit that "
+        "failed on the way or after the look was changed. A post that already reads right is left alone.",
+        "relations-check": "Read-only check, safe on the live database: put lines of relations under the text of "
+        "every kept post and show that title, score, addresses, description, Note and hashtags read back "
+        "exactly as before, and that no address inside the lines is taken for a link. Sends and writes nothing.",
     }
     parser = argparse.ArgumentParser(
         prog=f"links-watcher {command}", description=descriptions[command], epilog=EXIT_CODES
@@ -732,6 +812,32 @@ def build_parser(command: str) -> argparse.ArgumentParser:
     elif command == "alive":
         parser.add_argument("messages", nargs="+", metavar="MESSAGE", help=MESSAGE_HELP)
         parser.add_argument("--dry-run", action="store_true", help="check and show what would be done; change nothing")
+    elif command == "relate":
+        parser.add_argument("links", nargs="*", metavar="LINK", help=LINK_HELP + " (two of them)")
+        parser.add_argument("--kind", choices=relations.KINDS, help="how the two point to each other")
+        parser.add_argument(
+            "--change", action="store_true", help="the pair is already related in another way: make it this one"
+        )
+        parser.add_argument(
+            "--batch",
+            metavar="PATH",
+            help='relate many pairs: a JSON array, or one JSON object per line, of {"a": LINK, "b": LINK, '
+            '"kind": "alternative" | "complement" | "related", "change": false}; - reads stdin',
+        )
+        parser.add_argument("--dry-run", action="store_true", help="check, and show the lines each post would carry; change nothing")
+    elif command == "unrelate":
+        parser.add_argument("links", nargs=2, metavar="LINK", help=LINK_HELP)
+        parser.add_argument("--dry-run", action="store_true", help="check and show what would change; change nothing")
+    elif command == "relations":
+        parser.add_argument("links", nargs="*", metavar="LINK", help="only the relations of these: " + LINK_HELP)
+    elif command == "relations-write":
+        parser.add_argument("messages", nargs="*", metavar="MESSAGE", help=MESSAGE_HELP)
+        parser.add_argument("--all", action="store_true", help="every post that keeps a related link or carries lines")
+        parser.add_argument("--force", action="store_true", help="edit a post even if the database says it reads right")
+        parser.add_argument("--dry-run", action="store_true", help="show the lines each post would carry; change nothing")
+    elif command == "relations-check":
+        parser.add_argument("--db", metavar="PATH", help="the database to read (default: DB_PATH); a copy will do")
+        parser.add_argument("--chat", type=int, metavar="ID", help="the chat to check (default: ALLOWED_CHAT_IDS, else every chat with kept texts)")
     elif command == "unarchive":
         parser.add_argument("links", nargs="+", metavar="LINK", help="an archived link, in any spelling")
     elif command == "check":
@@ -763,7 +869,42 @@ def cmd_alive(args: argparse.Namespace, config: Mapping[str, str]) -> int:
     return run_alive(args, config)
 
 
+def cmd_relate(args: argparse.Namespace, config: Mapping[str, str]) -> int:
+    from .relate import run_relate  # imported here: relate builds on this module
+
+    return run_relate(args, config)
+
+
+def cmd_unrelate(args: argparse.Namespace, config: Mapping[str, str]) -> int:
+    from .relate import run_unrelate
+
+    return run_unrelate(args, config)
+
+
+def cmd_relations(args: argparse.Namespace, config: Mapping[str, str]) -> int:
+    from .relate import run_list
+
+    return run_list(args, config)
+
+
+def cmd_relations_write(args: argparse.Namespace, config: Mapping[str, str]) -> int:
+    from .relate import run_write
+
+    return run_write(args, config)
+
+
+def cmd_relations_check(args: argparse.Namespace, config: Mapping[str, str]) -> int:
+    from .relcheck import run  # reads only: opens the database read-only and never calls Telegram
+
+    return run(args, config)
+
+
 RUN = {
+    "relate": cmd_relate,
+    "unrelate": cmd_unrelate,
+    "relations": cmd_relations,
+    "relations-write": cmd_relations_write,
+    "relations-check": cmd_relations_check,
     "dead": cmd_dead,
     "alive": cmd_alive,
     "move": cmd_move,
@@ -796,6 +937,13 @@ def main(command: str, argv: list[str]) -> int:
             parser.error("name the posts and give --since YYYY-MM-DD (or --list)")
     if command == "check" and bool(args.messages) == args.all:
         parser.error("name the posts to check, or pass --all")
+    if command == "relate":
+        if args.batch is not None and (args.links or args.kind):
+            parser.error("--batch takes each pair and its kind from the file, not from the command line")
+        if args.batch is None and (len(args.links) != 2 or args.kind is None):
+            parser.error("name two links and give --kind (or --batch)")
+    if command == "relations-write" and bool(args.messages) == args.all:
+        parser.error("name the posts to write, or pass --all")
     try:
         return RUN[command](args, post.load_config(os.environ))
     except PostError as err:

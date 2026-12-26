@@ -380,6 +380,13 @@ links-watcher find --tags
 links-watcher dead MESSAGE [MESSAGE ...] --since YYYY-MM-DD [--dry-run]
 links-watcher dead --list
 links-watcher alive MESSAGE [MESSAGE ...] [--dry-run]
+links-watcher relate LINK LINK --kind {alternative,complement,related} [--change] [--dry-run]
+links-watcher relate --batch PATH [--change] [--dry-run]
+links-watcher unrelate LINK LINK [--dry-run]
+links-watcher relations [LINK ...]
+links-watcher relations-write MESSAGE [MESSAGE ...] [--force] [--dry-run]
+links-watcher relations-write --all [--force] [--dry-run]
+links-watcher relations-check [--db PATH] [--chat ID]
 ```
 
 `MESSAGE` is a message id or a link to the message (`https://t.me/c/<chat>/<topic>/<id>`, as
@@ -500,6 +507,8 @@ links-watcher alive MESSAGE [MESSAGE ...] [--dry-run]
   after deleting by hand. stdout says `exists` or `gone` for each. `--all` goes through every
   stored post, 3 seconds apart like the bot's full scan, so it is slow. If Telegram gives no
   clear answer the post is kept.
+- **`relate`**, **`unrelate`**, **`relations`**, **`relations-write`** and **`relations-check`**
+  make links point to each other: see [Links that point to each other](#links-that-point-to-each-other-links-watcher-relate).
 - **`find`** only reads, and needs no token. `--link` finds the posts holding a link, compared
   by the [usual rules](#how-links-are-compared); `--tag` the posts using a hashtag; `--tags`
   lists every hashtag used in the topics with its post count. Each post is one line: its link,
@@ -520,12 +529,192 @@ stderr, prefixed with the command's name. The token never appears in either.
 | 4 | Done at Telegram, but storing it failed. For `edit`, `move`, `dead` and `alive`: run the same command again. |
 | 5 | Unknown: the connection failed mid-request. stdout shows what was done before it. |
 | 8 | Telegram refused to delete at least one post: delete it by hand, then `check` it (after `move`: run the same `move` again). After `alive`: the reply under a hand-written message is too old to delete; it now says the link works again, delete it by hand. |
+| 9 | `relate`, `unrelate`, `relations-write`: the relations are recorded, but Telegram refused to write the lines of at least one post (stdout says `refused` for it). Run `links-watcher relations-write --all`. |
 
 **Beside the running bot.** The bot and these commands share one SQLite file. It is in WAL
 mode, every change is one short transaction, and a writer waits (up to 30 seconds) for the
 other's transaction instead of failing, so they can run at the same time. The tables of kept
-texts (`posts`), of moves (`moves`) and of dead-link marks (`dead_links`) are added to an existing database the first time a new
+texts (`posts`), of moves (`moves`), of dead-link marks (`dead_links`) and of relations (`relations`,
+`relation_lines`) are added to an existing database the first time a new
 version opens it; nothing else in it changes.
+
+## Links that point to each other (`links-watcher relate`)
+
+One link of the dictionary can point to another, in one of three ways:
+
+| Kind | Meaning | Example |
+|---|---|---|
+| `alternative` | They compete, you would pick one. | Paddle / Polar |
+| `complement` | They work well together. | yabai / SketchyBar |
+| `related` | Close by, neither of the two. | FFmpeg / HandBrake |
+
+```bash
+links-watcher relate paddle.com polar.sh --kind alternative
+links-watcher relate paddle.com polar.sh --kind related --change     # the pair had another kind
+links-watcher relate --batch pairs.jsonl --dry-run
+links-watcher unrelate paddle.com polar.sh
+links-watcher relations                  # every relation
+links-watcher relations tauri.app        # those of one link
+links-watcher relations-write --all      # write the lines of every post anew from the database
+links-watcher relations-check            # read-only: show that such lines leave every post readable
+```
+
+`LINK` is a link in any spelling, compared [as everywhere else](#how-links-are-compared), or a
+post (its message id or its `https://t.me/c/...` link), which stands for the address under the
+post's title.
+
+**The rules.**
+
+- A relation is set once and holds in both directions: `relate A B` and `relate B A` are the
+  same, and one row in the database holds both.
+- Two links have at most one relation. Setting a second kind on a pair is refused, naming the
+  kind that stands; `--change` (in a batch: `"change": true`) replaces it.
+- Both ends must be kept links: links that a post in the topics holds (not General, not an
+  ignored topic). An unknown one, an archived one, or a link with itself is refused, saying which.
+- Nothing is worked out. A-B and B-C never make A-C, and shared hashtags make nothing.
+- A relation belongs to the **address**, in the form the duplicate check uses, never to a message.
+  Moving a post to another tier keeps it. So does replacing the address with `edit`: when an edit
+  takes one link out of a post and puts one new link in, the relations go to the new address (the
+  command says so). An edit that changes several links at once leaves the relations with the old
+  address and warns.
+- A link that is archived or deleted keeps its relations, but they stop showing on the other
+  ends. They show again when the link is posted again. A post marked as a
+  [dead link](#managing-posts-links-watcher-edit-show-delete-) stays shown, its name struck through.
+
+**In the post.** A post whose link has relations carries one line for each kind that has any,
+under everything else, after one empty line. Each name is a link to that post in the group:
+
+```
+Paddle — 4/5
+https://paddle.com
+
+Merchant of record for software.
+
+Note: takes a cut of every sale
+#payments
+
+⚖️ Alternative: Polar
+🧩 Works with: Stripe Tax · Zed
+📎 Related: Lemon Squeezy
+```
+
+- A link with no relations has no such line, and its post stays as it is to the letter. Taking
+  the last relation away puts the post back to exactly what it was.
+- The names are the other posts' titles, in alphabetical order (for a post nobody posted from
+  the command line: its address). They are links by message entity, like the bold `Note:` line,
+  so the text stays plain.
+- **The kept text stays the text without the lines**, as with the dead-link mark: `show`, `find`,
+  the hashtags, the stored links, the duplicate check and the archive see no difference, and
+  `edit`, `move`, `dead` and `alive` send a post with its lines under it.
+- **The bot never takes these lines for links somebody posted.** A line is recognised by its
+  label and its links to messages, and everything inside it (the links to other posts, a name that
+  looks like a domain, a `#` in a name) is left out wherever a message is read: by the commands
+  when Telegram returns the edited post, by the live bot, and by the import of a chat export. A
+  line somebody types, such as `Related: example.com`, holds no link to a message and counts as
+  before.
+- **A post near Telegram's limit of 4096 characters is never shortened for these lines.** The
+  lines get the room the post leaves. If a line does not fit, its last names are left out and it
+  ends in `and 2 more`; if not even one name fits, the line is left out. The command warns, the
+  relation is recorded all the same, and the other end shows it in full.
+
+**Adding, changing and removing.** The order is always the same: every pair is checked; the
+relations are written to the database, all of them in one transaction; then each post that keeps
+one of the links is edited, once. stdout holds one line per pair and then one per post,
+tab-separated:
+
+```
+related	alternative	paddle.com	polar.sh
+written	https://t.me/c/1234567890/101/11
+written	https://t.me/c/1234567890/101/12
+```
+
+| First field | Meaning |
+|---|---|
+| `related`, `changed`, `unchanged` | The pair: recorded, changed to another kind (a last field says `was:<kind>`), or already there. |
+| `unrelated`, `not-related` | `unrelate`: taken away, or there was nothing to take away. |
+| `written`, `cleared` | The post was edited: it carries its lines now, or its last line was taken off. |
+| `unchanged` | The post already read right; Telegram was not called. |
+| `not-editable` | A post the bot did not send (one written by hand). The bot cannot edit it, so the relation is kept and shows on the other end only. Exit code 0: this is how it stays. |
+| `refused` | Telegram refused the edit. The relation is recorded; exit code 9. |
+
+- **The database is what counts.** A post that could not be written is named, with exit code 9
+  (Telegram refused) or 5 (the connection failed, the run stops there). Running the same command
+  again, or `relations-write --all`, writes what is missing and nothing else: the database
+  remembers the lines each post was last given (table `relation_lines`), so a post that reads
+  right is not edited twice.
+- `--dry-run` runs every check and shows the lines each post would carry, changing nothing.
+
+**Many pairs at once (`--batch`).** A JSON array, or one JSON object per line; `-` reads stdin:
+
+```json
+{"a": "paddle.com", "b": "polar.sh", "kind": "alternative"}
+{"a": "tauri.app", "b": "vite.dev", "kind": "complement"}
+{"a": 1234, "b": "https://t.me/c/1234567890/102/1300", "kind": "related", "change": true}
+```
+
+1. **Every pair is checked before anything is written.** One bad pair refuses the whole file:
+   each failing item is listed with its number and its reason, and nothing changes. The same pair
+   twice in one file is such a failure.
+2. All relations are written in one transaction.
+3. Each touched post is edited once, however many pairs touch it, 3 seconds apart (Telegram
+   allows a bot about 20 messages a minute in one group; a 429 is waited out on top).
+4. After a break, run the same file again. Pairs already recorded say `unchanged`, posts already
+   written are skipped without a call, and the rest is done.
+
+**Listing.** `relations` only reads and needs no token. One line per relation: the kind, the two
+links, the post of each (or `-`), and `shown` or `hidden` (an end that no post keeps right now).
+
+**Writing the lines anew (`relations-write`).** For an edit that failed on the way, and after
+changing the look. It compares what each post should carry with what it was last given and edits
+the posts that differ; `--force` edits a post that carries lines even if the database says it
+reads right.
+`--all` takes every post that keeps a related link or carries lines.
+
+**What the other commands do.** `move` sends the copy with its lines and corrects the lines that
+point at the moved post, whose number changed. `edit` keeps the lines, and writes the other ends
+anew if the title changed. `delete`, `archive` and `check` take a post that is gone off the other
+ends. `post` brings back the relations of a link that returns. `dead` and `alive` strike the name
+on the other ends, or clear it. None of them fails because of this: a post whose lines could not
+be rewritten is a warning with the command that puts it right. The live bot does the same when it
+archives a post with `/archive`, finds a post deleted, or sees a related link posted again. A post
+deleted by hand is noticed only when the bot next checks it (`/scan_everything`, a listing,
+`links-watcher check`).
+
+**The look** is in one place, `links_watcher/relmark.py`: the words, the marks and what stands
+between two names (`LOOKS`, and `LOOK`, the one in use). Two looks are there, drawn side by side
+on the same two posts in [`docs/relations-look.png`](docs/relations-look.png)
+(`uv run python scripts/relations_picture.py --png` draws it again from the code). After changing
+the look, `links-watcher relations-write --all` writes every post anew. Keep an old look in
+`LOOKS`, or its labels in `PAST_LABELS`, so that posts still carrying it are read correctly.
+
+**The check (`relations-check`).** Before anything goes live, this shows on the real posts that
+the lines do no harm. For every kept post it puts lines of all three kinds under the text, naming
+other kept posts (among them titles that Telegram could take for a link or a hashtag), and reads
+the result back the way the program reads a message:
+
+- the text without the lines is the text that was there, to the letter, so the title, score,
+  addresses, description, `Note:` lines and hashtags are unchanged; the tier is the topic, which
+  is not touched;
+- the links and hashtags read from the post are the same as without the lines, so no address
+  inside a line counts as a duplicate or as a new link;
+- the post is not shortened; where it is too near the limit for every name, the line says
+  `left-out=N`.
+
+stdout has one line per post: `ok`, `FAIL` or `skipped` (a text with no link, or in General or
+an ignored topic), then the link, `tier=N` and `lines=N` or the reason. The exit code is 1 if a
+post failed. **It only reads**: the database is opened read-only, so SQLite itself refuses every
+write and no table is added; no token is needed; nothing is sent. It runs on the live database,
+or on a copy of it:
+
+```bash
+fly ssh console -a links-watcher -C "links-watcher relations-check"     # on the machine, once this version runs there
+links-watcher relations-check --db /path/to/a/copy.db                    # anywhere, on a copy
+```
+
+A copy must be a whole one: the live file is in WAL mode, so take it with
+`sqlite3 /data/links_watcher.db ".backup /tmp/copy.db"` rather than by copying the one file.
+Without `ALLOWED_CHAT_IDS` in the environment the check reads every chat that has kept texts;
+`TIER_TOPICS` and `IGNORED_TOPIC_IDS` are used if they are set.
 
 ## Old messages (`archive/`)
 

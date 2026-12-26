@@ -104,6 +104,54 @@ class Responder(Protocol):
     async def edit(self, chat_id: int, message_id: int, text: str) -> bool: ...
     async def delete(self, chat_id: int, message_id: int) -> bool: ...
 
+    # Optional: ``async def rewrite(chat_id, message_id, text, entities) -> bool`` replaces the text
+    # of one of the bot's posts, formatting included. The bot's responder has it, and so the lines
+    # of relations follow what the bot itself finds out (see ``related_posts``). The command line's
+    # has not: its commands rewrite those lines themselves, and report on it.
+
+
+def related_posts(store: Store, responder: Responder, chat_id: int, message_id: int) -> list[int]:
+    """The posts whose lines of relations name this message's links (see ``relations``); to be
+    asked *before* the message changes or is forgotten. Empty for a responder that cannot rewrite."""
+    if not hasattr(responder, "rewrite"):
+        return []
+    from . import relations  # imported late: relations builds on post, which builds on this module
+
+    try:
+        return relations.neighbours(store, chat_id, message_id)
+    except Exception:
+        log.exception("Could not look up the relations of message %s", message_id)
+        return []
+
+
+async def rewrite_lines(store: Store, responder: Responder, chat_id: int, message_ids: Iterable[int]) -> None:
+    """Bring the lines of relations of these posts in line with the database, where they differ.
+
+    A link that left the posts (deleted, archived) stops showing on the other ends, and one that
+    came back shows again. A post that cannot be rewritten is logged and stays known as behind:
+    ``links-watcher relations-write`` puts it right.
+    """
+    ids = list(dict.fromkeys(message_ids))
+    if not ids or not hasattr(responder, "rewrite"):
+        return
+    from . import relations
+
+    try:
+        graph = relations.Graph.load(store, chat_id)
+        for message_id in ids:
+            _result, rendered, lines = relations.plan(store, chat_id, message_id, graph)
+            if rendered is None:
+                continue
+            if await responder.rewrite(chat_id, message_id, rendered.text, rendered.entities):
+                store.save_relation_lines(chat_id, message_id, lines.signature)
+            else:
+                log.warning(
+                    "The lines of relations of message %s were not rewritten; run: links-watcher relations-write %s",
+                    message_id, message_id,
+                )
+    except Exception:
+        log.exception("Could not rewrite lines of relations in chat %s", chat_id)
+
 
 @dataclass
 class Incoming:
@@ -254,6 +302,7 @@ class Checker:
     async def forget(self, message_id: int) -> None:
         """Take a post out of the live data, and tidy up the warnings that depended on it."""
         keys = self.store.message_links(self.chat_id, message_id)
+        around = related_posts(self.store, self.responder, self.chat_id, message_id)
         mark = self.store.dead(self.chat_id, message_id)
         if mark is not None and mark.reply_id:  # the reply under a message the bot could not edit goes with it
             await self.responder.delete(self.chat_id, mark.reply_id)
@@ -262,6 +311,8 @@ class Checker:
         for source in self.store.link_warning_sources(self.chat_id, keys, message_id):
             if source != self.skip:
                 await self.resync_link_warning(source)
+        # Its relations stay on record; the posts that named it stop showing it.
+        await rewrite_lines(self.store, self.responder, self.chat_id, around)
 
     async def earliest_copies(self, keys: Iterable[str], before_message_id: int) -> dict[str, MessageRef]:
         """For each repeated link, the oldest earlier copy that still exists."""
@@ -614,12 +665,17 @@ async def handle(
         else [tag for tag in tags if await checker.is_new_hashtag(tag, msg.message_id, topics_only=msg.forum)]
     )
 
+    around = related_posts(store, responder, msg.chat_id, msg.message_id)  # by the links it held
     store.save_message(msg.chat_id, msg.message_id, msg.thread_id, keys, tags, msg.created_at)
     # An edit that took a link away (or turned it into, or out of, a design reference) may leave
     # the warnings of later messages pointing here: bring those up to date.
     dropped = sorted(before["link"] - set(keys))
     for source in store.link_warning_sources(msg.chat_id, dropped, msg.message_id):
         await checker.resync_link_warning(source)
+    # A link with relations that is posted again shows on the other ends again, and one an edit
+    # took away stops showing there.
+    around += related_posts(store, responder, msg.chat_id, msg.message_id)
+    await rewrite_lines(store, responder, msg.chat_id, around)
 
     marked = marked_links(keys) if msg.thread_id in tier_topics else {}
     # Links an admin archived: like everything else, not looked at in General.
