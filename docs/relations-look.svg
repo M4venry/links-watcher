@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="944" height="646" viewBox="0 0 944 646" font-family="-apple-system, 'SF Pro Text', 'Helvetica Neue', 'Segoe UI', Roboto, sans-serif">
+<rect width="944" height="646" fill="#0e1621"/>
+<g transform="translate(0 0)">
+<text x="30" y="38" font-size="14" fill="#6d7f8f">A mark and a word (the look in use)</text>
+<rect x="28" y="56" width="430" height="308" rx="14" fill="#182533"/>
+<text x="42" y="83" font-size="15" font-weight="600" fill="#5fb8a3">links-watcher</text>
+<text x="42" y="106" font-size="15" fill="#f5f5f5" xml:space="preserve">IINA — 5/5</text>
+<text x="42" y="128" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan fill="#6ab3f3">https://iina.io</tspan></text>
+<text x="42" y="150" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="42" y="172" font-size="15" fill="#f5f5f5" xml:space="preserve">The modern video player for macOS.</text>
+<text x="42" y="194" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="42" y="216" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan font-weight="600">Note: needs macOS 11 or later</tspan></text>
+<text x="42" y="238" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan fill="#6ab3f3">#video</tspan> <tspan fill="#6ab3f3">#macos</tspan></text>
+<text x="42" y="260" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="42" y="282" font-size="15" fill="#f5f5f5" xml:space="preserve">⚖️ Alternative: <tspan fill="#6ab3f3">VLC</tspan></text>
+<text x="42" y="304" font-size="15" fill="#f5f5f5" xml:space="preserve">🧩 Works with: <tspan fill="#6ab3f3">FFmpeg</tspan></text>
+<text x="42" y="326" font-size="15" fill="#f5f5f5" xml:space="preserve">📎 Related: <tspan fill="#6ab3f3" text-decoration="line-through">HandBrake</tspan> · <tspan fill="#6ab3f3">mpv</tspan></text>
+<text x="444" y="354" font-size="12" fill="#6d7f8f" text-anchor="end">edited 14:02</text>
+<rect x="28" y="376" width="430" height="242" rx="14" fill="#182533"/>
+<text x="42" y="403" font-size="15" font-weight="600" fill="#5fb8a3">links-watcher</text>
+<text x="42" y="426" font-size="15" fill="#f5f5f5" xml:space="preserve">VLC — 4/5</text>
+<text x="42" y="448" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan fill="#6ab3f3">https://www.videolan.org/vlc/</tspan></text>
+<text x="42" y="470" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="42" y="492" font-size="15" fill="#f5f5f5" xml:space="preserve">Plays everything, on every system.</text>
+<text x="42" y="514" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan fill="#6ab3f3">#video</tspan></text>
+<text x="42" y="536" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="42" y="558" font-size="15" fill="#f5f5f5" xml:space="preserve">⚖️ Alternatives: <tspan fill="#6ab3f3">IINA</tspan> · <tspan fill="#6ab3f3">mpv</tspan></text>
+<text x="42" y="580" font-size="15" fill="#f5f5f5" xml:space="preserve">📎 Related: <tspan fill="#6ab3f3">FFmpeg</tspan></text>
+<text x="444" y="608" font-size="12" fill="#6d7f8f" text-anchor="end">edited 14:02</text>
+<text x="488" y="38" font-size="14" fill="#6d7f8f">Words alone, in italics</text>
+<rect x="486" y="56" width="430" height="308" rx="14" fill="#182533"/>
+<text x="500" y="83" font-size="15" font-weight="600" fill="#5fb8a3">links-watcher</text>
+<text x="500" y="106" font-size="15" fill="#f5f5f5" xml:space="preserve">IINA — 5/5</text>
+<text x="500" y="128" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan fill="#6ab3f3">https://iina.io</tspan></text>
+<text x="500" y="150" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="500" y="172" font-size="15" fill="#f5f5f5" xml:space="preserve">The modern video player for macOS.</text>
+<text x="500" y="194" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="500" y="216" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan font-weight="600">Note: needs macOS 11 or later</tspan></text>
+<text x="500" y="238" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan fill="#6ab3f3">#video</tspan> <tspan fill="#6ab3f3">#macos</tspan></text>
+<text x="500" y="260" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="500" y="282" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan font-style="italic">Instead</tspan>: <tspan fill="#6ab3f3">VLC</tspan></text>
+<text x="500" y="304" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan font-style="italic">Together with</tspan>: <tspan fill="#6ab3f3">FFmpeg</tspan></text>
+<text x="500" y="326" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan font-style="italic">See also</tspan>: <tspan fill="#6ab3f3" text-decoration="line-through">HandBrake</tspan>, <tspan fill="#6ab3f3">mpv</tspan></text>
+<text x="902" y="354" font-size="12" fill="#6d7f8f" text-anchor="end">edited 14:02</text>
+<rect x="486" y="376" width="430" height="242" rx="14" fill="#182533"/>
+<text x="500" y="403" font-size="15" font-weight="600" fill="#5fb8a3">links-watcher</text>
+<text x="500" y="426" font-size="15" fill="#f5f5f5" xml:space="preserve">VLC — 4/5</text>
+<text x="500" y="448" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan fill="#6ab3f3">https://www.videolan.org/vlc/</tspan></text>
+<text x="500" y="470" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="500" y="492" font-size="15" fill="#f5f5f5" xml:space="preserve">Plays everything, on every system.</text>
+<text x="500" y="514" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan fill="#6ab3f3">#video</tspan></text>
+<text x="500" y="536" font-size="15" fill="#f5f5f5" xml:space="preserve"></text>
+<text x="500" y="558" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan font-style="italic">Instead</tspan>: <tspan fill="#6ab3f3">IINA</tspan>, <tspan fill="#6ab3f3">mpv</tspan></text>
+<text x="500" y="580" font-size="15" fill="#f5f5f5" xml:space="preserve"><tspan font-style="italic">See also</tspan>: <tspan fill="#6ab3f3">FFmpeg</tspan></text>
+<text x="902" y="608" font-size="12" fill="#6d7f8f" text-anchor="end">edited 14:02</text>
+</g>
+</svg>
